@@ -423,9 +423,19 @@ def deadline_of(row):
     锚点是"最后一次有动静的时刻"，不是"领取时刻"：
     执行中的指令只要还在上报进度就说明设备活着，不该被一刀切掉；
     真正该判超时的是"领了之后彻底静默"。
+
+    RUNNING 额外加一道**绝对窗口上限**（从开始执行起算 3 × timeout_ms）：
+    只盯"最后一次有动静"会让一直规律报进度的心跳无限续命——设备既不完成
+    也不失败，永远占着队列（development-log 记录的第2周遗留缺陷）。
+    这道上限给足合法长采集（capture ≤ 10s，timeout ≤ 40s → 上限 ≤ 120s）以
+    余量，同时保证僵尸设备最终必然被结算。
     """
     if row["state"] == PENDING:
         return row["t_created_ms"] + row["ttl_ms"]
+    if row["state"] == RUNNING:
+        started = row["t_started_ms"] or row["t_claimed_ms"] or row["t_created_ms"]
+        return min(row["t_last_event_ms"] + row["timeout_ms"],
+                   started + 3 * row["timeout_ms"])
     return row["t_last_event_ms"] + row["timeout_ms"]
 
 
@@ -515,10 +525,17 @@ def sweep(conn, now=None, actor="server"):
             # RUNNING 一律不重排队：设备已经开始执行，静默可能只是网络抖动，
             # 而重跑一次采集会得到"两批数据对不上号"的更坏结果。
             # 判成超时让人看见、由人决定是否重发，比自动重试更诚实。
-            reason = ("执行中静默超过 %d ms（progress=%s）"
-                      % (row["timeout_ms"], row["progress"])
-                      if row["state"] == RUNNING else
-                      "领取后静默超过 %d ms，重试次数已用尽" % row["timeout_ms"])
+            started = row["t_started_ms"] or row["t_claimed_ms"] or row["t_created_ms"]
+            wall_cap_ms = 3 * row["timeout_ms"]
+            if row["state"] == RUNNING and now >= started + wall_cap_ms:
+                reason = ("执行超过绝对窗口上限 %d ms（3 × timeout_ms，含进度心跳）"
+                          "仍无终态（progress=%s）"
+                          % (wall_cap_ms, row["progress"]))
+            elif row["state"] == RUNNING:
+                reason = ("执行中静默超过 %d ms（progress=%s）"
+                          % (row["timeout_ms"], row["progress"]))
+            else:
+                reason = "领取后静默超过 %d ms，重试次数已用尽" % row["timeout_ms"]
             _move(conn, row, TIMEOUT, actor, now,
                   {"reason": reason,
                    "attempts": row["attempts"],

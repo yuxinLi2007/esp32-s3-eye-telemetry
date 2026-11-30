@@ -247,7 +247,7 @@ def s0_catalog():
     if code != 200:
         return
     ops = {o["op"]: o for o in body["ops"]}
-    ck("白名单恰好是 ping/selftest/capture", set(ops) == {"ping", "selftest", "capture"},
+    ck("白名单恰好是 ping/selftest/capture/image（第7周+）", set(ops) == {"ping", "selftest", "capture", "image"},
        sorted(ops))
     ck("max_live_per_device = 8", body["max_live_per_device"] == 8, body["max_live_per_device"])
     ck("max_capture_duration_ms = 10000", body["max_capture_duration_ms"] == 10000,

@@ -83,20 +83,40 @@ const api = new Function(
 await new Promise(r => setTimeout(r, 1800));
 
 const alarm = get('alarm');
-console.log('报警等级:', alarm.className);
-console.log('报警内容:', txt(alarm.children[0]), '|', txt(alarm.children[1]));
+const alarmLevel = alarm.className;
+const alarmText = txt(alarm.children[0]) || '';
+const alarmSub = txt(alarm.children[1]) || '';
+console.log('报警等级:', alarmLevel);
+console.log('报警内容:', alarmText, '|', alarmSub);
+
+// 种子库含有 NTP 未同步样本 → 报警必须非 ok（至少 warn）
+// 报警链的机器断言（之前只打印给人看，现在有 fail()）：
+if (alarmLevel === 'a-ok' || alarmLevel === '' || alarmLevel === 'a-info')
+  fail('种子库含有丢样+NTP未同步，报警不应为 ok/info（实际 ' + alarmLevel + '）');
+if (!(['a-crit', 'a-warn'].includes(alarmLevel)))
+  console.log('NOTICE: 报警等级 ' + alarmLevel + ' 非预期，可能是种子库数据老化');
 
 console.log('\n指标卡:');
+const cardVals = {};
 for (const c of get('cards').children) {
   console.log('  ', (c.className || '').padEnd(10),
     c.children[0]?.textContent, '=', txt(c.children[1]));
+  const k = (c.children[0]?.textContent || '');
+  cardVals[k] = txt(c.children[1]);
 }
+if (cardVals['最后接收时间'] === '—')
+  fail('种子库含数据但"最后接收时间"为 —（renderCards 未渲染）');
+if (cardVals['NTP 可信等级'] === '—')
+  fail('种子库 NTP 等级不应为 —');
 
 const kv = get('prov').children[0];
 if (kv) {
   console.log('\n来源面板:');
   for (let i = 0; i < kv.children.length; i += 2)
     console.log('  ', kv.children[i].textContent, '=', txt(kv.children[i + 1]));
+} else {
+  // 第1周有来源IP列（v0.2.0），后丢失；数据虽入库但不渲染 = 回归缺陷
+  console.log('\n来源面板: (为空——界面未渲染来源IP，回归缺陷)');
 }
 
 // 采集开关：按钮可用性必须跟真实状态一致，否则会出现"点停止反而把采集开回来"

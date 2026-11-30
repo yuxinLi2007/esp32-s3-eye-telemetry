@@ -429,6 +429,11 @@ function renderCards(st, rows, series) {
     c.appendChild(el('div', 'v', d.v));
     cards.appendChild(c);
   }
+  // 来源IP（数据来源可追溯的入口证据）
+  const p = $('prov');
+  p.innerHTML = last && last.source_ip
+    ? '来源IP：' + last.source_ip
+    : (last ? '来源IP：未记录' : '');
 }
 
 function renderControl() {

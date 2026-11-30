@@ -3,11 +3,13 @@
  * 独立小模块：只读轮询 /api/v1/devices + /api/v1/devices/{mac}/sources，
  * 渲染"未尝试/失败/成功/陈旧"四态 chip 与数据年龄（按观测时刻计算）。
  * - 全部新 DOM id（src_*），不动既有元素；自带 5s 轮询，不改既有轮询间隔；
- * - 不依赖 window.DASH（与 commands.js 相互独立），ui_check 的 DOM 桩不加载本文件。
+ * - 复用 window.DASH.api 适配 file:// 直开（不写死裸相对路径）。
  */
 (() => {
   const PANEL = document.getElementById('src_panel');
   if (!PANEL) return;
+
+  const api = (window.DASH && window.DASH.api) || (p => p);
 
   const SRC_LABEL = { gnss: 'GNSS 定位', imu: '惯性', net: '网络' };
   const STATUS_LABEL = {
@@ -25,7 +27,7 @@
 
   async function refresh() {
     try {
-      const r = await fetch('/api/v1/devices', { cache: 'no-store' });
+      const r = await fetch(api('/api/v1/devices'), { cache: 'no-store' });
       if (!r.ok) throw new Error('devices ' + r.status);
       const j = await r.json();
       const devs = j.devices || [];
@@ -44,8 +46,8 @@
         card.appendChild(macLine);
         PANEL.appendChild(card);
 
-        const rr = await fetch('/api/v1/devices/' + encodeURIComponent(d.device_mac) +
-                               '/sources', { cache: 'no-store' });
+        const rr = await fetch(api('/api/v1/devices/' + encodeURIComponent(d.device_mac) +
+                               '/sources'), { cache: 'no-store' });
         if (!rr.ok) continue;
         const sj = await rr.json();
         for (const [src, s] of Object.entries(sj.source_states || {})) {
@@ -64,8 +66,8 @@
         card.appendChild(note);
 
         // 第11周：三层上下文（原始观测/派生状态/交互决策）—— 已知事实＋待确认信息
-        const cr = await fetch('/api/v1/context?device_mac=' +
-          encodeURIComponent(d.device_mac), { cache: 'no-store' });
+        const cr = await fetch(api('/api/v1/context?device_mac=' +
+          encodeURIComponent(d.device_mac)), { cache: 'no-store' });
         if (cr.ok) {
           const cj = await cr.json();
           const ctxBlock = document.createElement('div');

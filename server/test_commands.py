@@ -624,6 +624,31 @@ def test_progress_heartbeat_extends_deadline(client, clock):
     assert get_cmd(client, rid)["state"] == "timeout"
 
 
+def test_running_heartbeat_cannot_extend_forever(client, clock):
+    """RUNNING 必须有绝对窗口上限：一直报进度的心跳不得无限续命。
+
+    development-log 记的第2周遗留缺陷——deadline 只看"最后一次有动静"，
+    设备只要持续发 progress 就能永远不超时，占着队列且永远不给结果。
+    修复后：无论进度心跳多规律，从开始执行起超过 3 × timeout_ms 即判 timeout。
+    """
+    rid = rid_of(post_cmd(client, "ping", token="wf"))
+    tmo = get_cmd(client, rid)["timeout_ms"]
+    claim_dict(client)
+    clock.advance(tmo - 1000)
+    assert post_result(client, rid, "running", progress=10).status_code == 200
+    assert get_cmd(client, rid)["state"] == "running"
+    for _ in range(5):
+        clock.advance(tmo - 1)               # 每次心跳 < 静默窗：只有绝对上限能终结
+        c = get_cmd(client, rid)                 # 查询即结算
+        if c["state"] == "timeout":
+            break
+        assert post_result(client, rid, "running", progress=60).status_code == 200
+    else:
+        c = get_cmd(client, rid)
+    assert c["state"] == "timeout", \
+        "持续报进度的心跳必须被绝对窗口上限终结（当前实现可无限续命）"
+
+
 def test_sweep_is_idempotent_and_leaves_terminal_alone(conn, client, clock):
     rid = rid_of(post_cmd(client, "ping", token="p"))
     clock.advance(commands.OPS["ping"]["ttl_ms"] + 1)

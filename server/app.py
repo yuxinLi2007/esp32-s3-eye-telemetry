@@ -18,9 +18,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import assistant
+import buttons
+import capability
 import commands
 import context
 import db
+import offline
 import remind
 import snapshots
 import sources
@@ -47,6 +50,7 @@ CONTROL_TOKEN = os.environ.get("CONTROL_TOKEN")
 async def lifespan(_app):
     conn = db.init_db(DB_PATH)
     commands.init_schema(conn)
+    buttons.ensure_schema(conn)
     snapshots.ensure_schema(conn)
     vision.ensure_schema(conn)
     sources.ensure_schema(conn)
@@ -963,6 +967,80 @@ def voice_context(context_id: str, conn=Depends(get_conn)):
         except commands.CommandError:
             pass
     return {"ok": True, "context": task_context.public_view(context_id)}
+
+
+# ============================================================ 第3周：按键事件
+# 板上按键 → POST /api/v1/button（板端上报，X-Ingest-Token）
+# Web 端 → GET /button 列表 + POST /button/{id}/respond（CONTROL_TOKEN，复用指令通道下发 notify）
+
+class ButtonPressIn(BaseModel):
+    device_mac: str
+    boot_id: str
+    press_seq: int = Field(ge=0)
+    fw: str | None = None
+    uptime_ms: int | None = None
+    t_device_ntp_ms: int | None = None
+    ntp_synced: bool = False
+    ntp_age_s: int | None = None
+    queue_dropped: int = Field(default=0, ge=0)
+
+
+@app.post("/api/v1/button", status_code=201,
+          dependencies=[Depends(require_ingest_token)])
+def button_press(payload: ButtonPressIn, conn=Depends(get_conn)):
+    row, created = buttons.record(
+        conn, device_mac=payload.device_mac, boot_id=payload.boot_id,
+        press_seq=payload.press_seq, fw_version=payload.fw,
+        uptime_ms=payload.uptime_ms, t_device_ntp_ms=payload.t_device_ntp_ms,
+        ntp_synced=payload.ntp_synced, ntp_age_s=payload.ntp_age_s,
+        queue_dropped=payload.queue_dropped)
+    return JSONResponse(
+        status_code=201 if created else 200,
+        content={"ok": True, "created": created, "event": row})
+
+
+@app.get("/api/v1/button")
+def button_list(limit: int = Query(default=20, ge=1, le=100),
+                state: str | None = None,
+                conn=Depends(get_conn)):
+    return {"ok": True, "events": buttons.list_events(conn, limit=limit, state=state)}
+
+
+@app.get("/api/v1/button/stats")
+def button_stats(conn=Depends(get_conn)):
+    return {"ok": True, "stats": buttons.stats(conn)}
+
+
+class RespondIn(BaseModel):
+    decision: str = Field(pattern="^(ack|cancel)$")
+    note: str | None = Field(default=None, max_length=200)
+
+
+@app.post("/api/v1/button/{event_id}/respond",
+          dependencies=[Depends(require_control_token)])
+def button_respond(event_id: int, payload: RespondIn, request: Request,
+                   conn=Depends(get_conn)):
+    row = buttons.respond(conn, event_id, payload.decision,
+                          created_by=request.client.host if request.client else "web",
+                          note=payload.note)
+    return {"ok": True, "event": row}
+
+
+# ============================================================ 第13周：运行位置清单
+@app.get("/api/v1/capability")
+def capability_get():
+    return capability.capability()
+
+
+# ============================================================ 第14周：离线状态
+@app.get("/api/v1/offline")
+def offline_all(conn=Depends(get_conn)):
+    return {"ok": True, "devices": offline.all_status(conn)}
+
+
+@app.get("/api/v1/devices/{device_mac}/offline")
+def device_offline(device_mac: str, conn=Depends(get_conn)):
+    return {"ok": True, **offline.device_status(conn, device_mac)}
 
 
 # 界面挂在最后：Starlette 按注册顺序匹配，先注册的 /api 与 /health 不会被它抢走。

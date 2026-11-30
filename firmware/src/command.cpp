@@ -3,6 +3,7 @@
 #include <WiFi.h>
 
 #include "config.h"
+#include "button.h"  // 第3周：按键回应（notify 指令的物理反馈）
 #include "sensors.h"
 #include "uplink.h"
 
@@ -54,6 +55,7 @@ struct Command {
   long n;
   long interval_ms;
   uint32_t timeout_ms;
+  char decision[16];  // 第3周：notify 指令的回应决定
 };
 
 static DeviceSnapshot snap() {
@@ -200,6 +202,7 @@ static bool parse_claim(const String &body, Command &out) {
       String k = item.substring(0, eq), v = item.substring(eq + 1);
       if (k == "n") out.n = v.toInt();
       else if (k == "interval_ms") out.interval_ms = v.toInt();
+      else if (k == "decision") { strncpy(out.decision, v.c_str(), sizeof(out.decision)-1); }
       // 不认识的参数直接忽略：服务端加参数不该让老固件崩掉，
       // 但也不能假装执行了——所以最终回执里会带上固件版本，人对得上号。
     }
@@ -608,6 +611,20 @@ static void run_capture(const Command &c) {
   }
 }
 
+// ------------------------------------------------------------------ notify（第3周）
+static void run_notify(const Command &c) {
+  // 播放物理反馈图案（两下慢闪=回应 / 六下快闪=取消）
+  bool ok = button_play_decision(c.decision, g_idle);
+  if (ok) {
+    String res = "{\"played\":\"" + String(c.decision) + "\"}";
+    post_done(c.request_id, res, 0);
+  } else {
+    post_failed(c.request_id, "bad_param",
+                String("不支持的 decision：") + (c.decision ? c.decision : ""),
+                String());
+  }
+}
+
 // ------------------------------------------------------------------ 调度
 static void run_command(const Command &c) {
   g_executing = true;
@@ -620,6 +637,7 @@ static void run_command(const Command &c) {
   if (strcmp(c.op, "ping") == 0)            run_ping(c);
   else if (strcmp(c.op, "selftest") == 0)   run_selftest(c);
   else if (strcmp(c.op, "capture") == 0)    run_capture(c);
+  else if (strcmp(c.op, "notify") == 0)     run_notify(c);
   else {
     // 服务端加了新 op 而固件没更新：报 unsupported_op，让界面上出现一条明确
     // 的失败，而不是让用户盯着"执行中"等到超时——那种失败看不出是固件太旧。

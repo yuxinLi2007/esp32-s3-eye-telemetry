@@ -376,6 +376,22 @@ sudo journalctl -u telemetry -f
 但会在 `excluded_command_samples` 里如实报出过滤了多少条，
 加 `?request_id=xxx` 或 `?include_command_samples=true` 才看得到。
 
+### 按键触发与物理反馈闭环（第3周）
+
+| 方法 | 路径 | 鉴权 | 作用 |
+|---|---|---|---|
+| POST | `/api/v1/button` | `X-Ingest-Token` | 板端按键事件上报（幂等：同 boot_id+press_seq 不重复记录） |
+| GET | `/api/v1/button?limit=&state=` | 匿名 | 按键事件列表 |
+| GET | `/api/v1/button/stats` | 匿名 | 按键事件统计 |
+| POST | `/api/v1/button/{event_id}/respond` | `X-Control-Token` | 回应按键事件（ack/cancel → 经指令通道下发 notify 到设备） |
+
+闭环设计：按下 → LED 立刻闪（纯本地，不等网络）；上报失败在板上排队重试，
+排队溢出丢弃的数量随下次成功上报如实带出。Web 回应复用第 2 周指令通道
+（`op=notify`），设备收到后播放反馈图案（回应=两下慢闪，取消=六下快闪）。
+
+本地反馈排在首位且不依赖网络：断网时按键仍可确认触发，
+**不在远端未收到时假装已被回应**。
+
 ### 自然语言入口（第4周）
 
 | 方法 | 路径 | 鉴权 | 作用 |
@@ -655,6 +671,58 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
   A7 恢复默认 / A8 恢复后提醒 / A9 纠正 / A10 确认 / A11 忽略+冷却 / A12 冷却拦截 /
   B1 查看 / B2 语音查看 / B3 去重日志 / B4 前后对照）。
 
+### 目标端推理连接与联网服务（第13周）
+
+| 方法 | 路径 | 鉴权 | 作用 |
+|---|---|---|---|
+| GET | `/api/v1/capability` | 匿名 | 运行位置清单：各功能在 device/edge/server/external 的实际运行位置与可用状态 |
+
+关键问题"哪些功能在设备端运行，哪些依赖网络，断开外网后还能完成什么"的落点：
+
+- **运行位置清单**：`/api/v1/capability` 返回各模块的 `function / location / available / reason`，
+  供界面与状态回答实时展示。外部服务（LLM/Voice/Vision）未配置时 `available=false`，
+  answer 如实说明"以下外部服务不可用，系统已降级到本地基础反馈"。
+- **本地基础反馈**：板端采集（IMU+麦克风）、按键+LED、环形缓冲上传均为离线可用；
+  联网增强（自然语言、语音、视觉推理）依赖外部服务，不可用时降级到关键字规则。
+- **仅电脑推理标注为近端边缘验证**：目标设备验收需待实物接入。
+- **迁移**：为个人项目明确一个必须本地可用的交互（本项目 = 按键+LED 闭环）。
+
+### 断网告知与补传（第14周）
+
+| 方法 | 路径 | 鉴权 | 作用 |
+|---|---|---|---|
+| GET | `/api/v1/offline` | 匿名 | 全设备离线状态一览 |
+| GET | `/api/v1/devices/{mac}/offline` | 匿名 | 单设备离线状态：online/offline/unknown + 丢样累计 + 人话 |
+
+离线/恢复交互的核心设计：
+
+- **四态**：unknown（从未上报）→ online（30s 内有批次）→ offline（超 30s 无批次）。
+  界面据此显示"在线 / 可能离线 / 从未连接"。
+- **丢样不静默**：`total_dropped` 累计每次上报的 `dropped_since_last`，
+  离线后恢复时一次报出——**缓存满或数据丢失不会静默隐藏**。
+- **旧数据不冒充实时**：`t_obs_ms`（原始观测时间）与 `t_server_recv_ms`（服务端接收/补传时间）
+  分开展示，补传按原观测时间排序，界面标注"补传"而非"实时"。
+- **迁移**："本地已保存、远端待接收"的双重状态表达（本项目 = offline 仪表板）。
+
+### 重复、迟到与过期任务加固（第15周）
+
+| 方法 | 路径 | 鉴权 | 作用 |
+|---|---|---|---|
+| GET | `/api/v1/inferences?request_id=…` | 匿名 | 推理审计流（即使图像被清，请求-结果-反馈对应仍可反查） |
+| GET | `/api/v1/reminders/report` | 匿名 | 前后对照（触发次数 + 重放未重触发数 + 终局统计 + 反馈汇总） |
+
+第 15 周加固覆盖系统联调三项核心保证：
+
+- **同一事件重复到达不重复提醒**：提醒门 `gate()` 去重检查 `last_fired_ms` 在
+  `REMIND_DEDUP_MS` 窗口内不重复触发；命令层 `request_id` 幂等、`client_token`
+  幂等双重保障——**网络恢复后旧命令到达不会再次执行**。
+- **取消/过期任务不复活**：`cancel` → state=`cancelled`（终态，不可迁移）；
+  `expired`（TTL 内无人领取）→ 终态，设备后续轮询绝领不到该指令。
+  `sweep()` 对终态行不动不碰——**任何路径都不可能让 terminated 指令重新进入可执行状态**。
+- **任一故障能定位到具体环节**：每个错误码（`bad_param` / `already_terminal` /
+  `not_cancellable` / `model_unavailable` 等）都是唯一路径，
+  日志与事件链保留完整 `from_state → to_state + actor + detail`，审计可追踪。
+
 ### 数据契约
 
 #### `POST /api/v1/ingest` → 201，请求头 `X-Ingest-Token`
@@ -737,7 +805,7 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
 
 ```bash
 cd server
-python -m pytest test_ingest.py test_commands.py -q   # 104 项（27 + 80，第1周+第2周）
+python -m pytest test_ingest.py test_commands.py -q   # 114 项（32 + 82，第1周+第2周）
 node tools/ui_check.mjs                   # 对着真实服务端跑界面脚本
 node tools/ui_check.mjs --origin http://127.0.0.1:8001
 python tools/command_sim.py --url http://127.0.0.1:8002   # 端到端 162 项断言
@@ -815,6 +883,8 @@ node scripts/open-pr.mjs --ui-check-log .artifacts/ui_check-week-4.log   # 开�
 
 - [ ] **VPS 部署**（本 README 已给出方案，尚未实测）
 - [ ] **固件支持 HTTPS**：`WiFiClientSecure` + 证书校验，让令牌不明文上路
+- [x] **第3周按键闭环**（板上按键+LED 物理反馈+Web 回应，分支 `dsh/audit-18weeks`）
+- [x] **第13-15周（运行位置清单、离线状态、去重过期加固）**（分支 `dsh/audit-18weeks`）
 - [ ] 处理采样率抖动（I2S 读取改为非阻塞 / 独立任务）
 - [ ] 断电前缓冲样本的持久化或计数
 - [ ] 多姿态加速度标定
@@ -822,7 +892,6 @@ node scripts/open-pr.mjs --ui-check-log .artifacts/ui_check-week-4.log   # 开�
 - [ ] 多设备视图（指令面板已支持指定 MAC，图表仍是单设备）
 - [ ] 指令状态推送改 WebSocket/SSE，去掉 2 秒轮询
 - [ ] 控制令牌换短时效会话，别放 localStorage
-- [ ] `command_events` 的归档/清理策略（与 `control_log` 同一件事）
 
 ---
 

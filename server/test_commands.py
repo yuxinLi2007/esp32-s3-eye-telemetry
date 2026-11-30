@@ -295,7 +295,7 @@ def test_create_requires_control_token(client, monkeypatch):
 
 def test_ops_catalog_is_single_source_for_frontend(client):
     body = client.get("/api/v1/commands/ops").json()
-    assert {o["op"] for o in body["ops"]} == {"ping", "selftest", "capture", "image"}
+    assert {o["op"] for o in body["ops"]} == {"ping", "selftest", "capture", "image", "notify"}
     cap = [o for o in body["ops"] if o["op"] == "capture"][0]
     assert {p["name"] for p in cap["params"]} == {"n", "interval_ms"}
     img = [o for o in body["ops"] if o["op"] == "image"][0]     # 第7周：按需快照无参数
@@ -917,3 +917,34 @@ def test_migration_adds_request_id_to_week1_database(tmp_path):
     assert len(rows) == 2 and rows[0]["request_id"] is None
     assert db.count_command_samples(conn) == 0
     conn.close()
+
+
+# ================================================================== 第15周：去重与过期加固
+def test_expired_cannot_be_reclaimed(client, clock):
+    """过期指令（expired）绝不能被设备领取——不能复活。"""
+    rid = rid_of(post_cmd(client, "ping", token="e15"))
+    clock.advance(commands.OPS["ping"]["ttl_ms"] + 1)
+    assert get_cmd(client, rid)["state"] == "expired"
+    # expired 后设备来领 -> none（或别的指令，绝不可能是这条）
+    r = do_claim(client, mac=MAC, boot="B15")
+    if r.text.strip() != commands.CLAIM_NONE:
+        # 可能拿到别的 pending，但绝不是 expired 的那条
+        assert "req_" not in r.text or commands.decode_claim(r.text)["request_id"] != rid
+
+
+def test_cancelled_not_reclaimed(client, clock):
+    """已取消指令设备无法领取。"""
+    rid = rid_of(post_cmd(client, "ping", token="c15"))
+    assert client.post("/api/v1/commands/%s/cancel" % rid).status_code == 200
+    assert get_cmd(client, rid)["state"] == "cancelled"
+    r = do_claim(client, mac=MAC, boot="B15B")
+    if r.text.strip() != commands.CLAIM_NONE:
+        assert "req_" not in r.text or commands.decode_claim(r.text)["request_id"] != rid
+
+
+def test_request_id_collision_1000_same_ms(client):
+    """同一毫秒内 1000 个 request_id 无碰撞。"""
+    ids = set()
+    for _ in range(1000):
+        ids.add(commands.new_request_id(1700000000000))
+    assert len(ids) == 1000

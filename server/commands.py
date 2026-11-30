@@ -71,6 +71,7 @@ def can_transition(src, dst):
 # ---------------------------------------------------------------- 指令集
 INT = "int"
 BOOL = "bool"
+STR = "str"
 
 # 单次采集最长 10 秒。这不是拍的数：capture 与连续采集共用同一个主循环，
 # 采集期间板子不会上传，全靠环形缓冲扛着。RING_CAPACITY=240 @20Hz = 12 秒，
@@ -105,6 +106,18 @@ OPS = {
         "timeout_ms": 30_000,
         "desc": "按需环境快照：设备拍一张环境图并上传（POST /commands/{rid}/image），"
                 "done 回执前必须先传图；图像记录带采集时刻（服务端接收时刻为权威）",
+    },
+    # 第3周：板上按键的回应——Web 点"回应/取消"后经指令通道下发到设备播放 LED 图案。
+    "notify": {
+        "params": {
+            "decision": {"kind": "str", "pattern": "^(ack|cancel)$",
+                         "desc": "ack=回应(两下慢闪) cancel=取消(六下快闪)"},
+            "event_id": {"kind": INT, "lo": 1, "hi": 999999999,
+                         "desc": "对应的按键事件 id"},
+        },
+        "ttl_ms": 30_000,
+        "timeout_ms": 10_000,
+        "desc": "按键回应：设备播放物理反馈图案（ack=慢闪2下 / cancel=快闪6下）",
     },
 }
 
@@ -304,6 +317,13 @@ def _coerce(spec, name, value):
         if isinstance(value, bool):
             return value
         raise CommandError("参数 %s 必须是布尔值，收到 %r" % (name, value), "bad_param")
+    if kind == STR:
+        sv = str(value).strip()
+        if "pattern" in spec:
+            p = re.compile(spec["pattern"])
+            if not p.match(sv):
+                raise CommandError("参数 %s 格式不匹配（需匹配 %s，收到 %r）" % (name, spec["pattern"], sv), "bad_param")
+        return sv
     raise CommandError("未知参数类型 %s" % kind, "bad_param")
 
 

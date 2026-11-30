@@ -99,8 +99,22 @@
 <div class="wrap">
   <section class="cards" id="cards"></section>
 
-  <!-- 第10周：多源独立状态页（观测时刻 vs 接收时刻；未尝试/失败/成功/陈旧）。
-       sources.js 负责渲染与刷新（自带 5s 轮询，不动既有轮询间隔）。 -->
+  <!-- 第3周：按键事件面板（板端按键 → 实时出现 → 回应/取消）。
+       button.js 负责渲染与刷新（2s 轮询）。 -->
+  <section class="srcwrap" id="btn_section">
+    <div class="src-head">按键事件（第3周）
+      <span class="src-sub">板上按键 → 实时显示 → 回应/取消</span>
+      <span id="btn_stats"></span>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th class="l">序号</th><th class="l">设备</th><th class="l">状态</th><th class="l">操作</th></tr></thead>
+        <tbody id="btn_tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 第10周：多源独立状态页（观测时刻 vs 接收时刻；未尝试/失败/成功/陈旧）。-->
   <section class="srcwrap" id="src_section">
     <div class="src-head">多源状态（第10周）
       <span class="src-sub">未尝试 / 失败 / 成功 / 陈旧 · 年龄按观测时刻计算</span>
@@ -832,6 +846,7 @@ window.DASH = {
 };
 </script>
 <script src="commands.js"></script>
+<script src="button.js"></script>
 <script src="sources.js"></script>
 <script src="reminders.js"></script>
 </body>

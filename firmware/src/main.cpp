@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include "command.h"   // 第2周：远程指令的领取与执行（独立模块，本文件只接线）
+#include "button.h"  // 第3周：板上按键与 LED 物理反馈
 #include "config.h"
 #include "secrets.h"
 #include "sensors.h"
@@ -297,6 +298,8 @@ void setup() {
   // 第2周接线：把"现场取值"和"连续流节拍"两个回调交给指令模块。
   // 放在 sensors_begin 之后：自检/采集要用的传感器此时才真正就绪。
   command_begin(fill_snapshot, stream_tick);
+  // 第3周接线：按键模块也共享同一份"现场取值"回调。
+  button_begin(fill_snapshot);
   Serial.printf("[cfg] 服务端=%s  采样=%dms  上传=%dms\n", SERVER_URL,
                 SAMPLE_INTERVAL_MS, UPLOAD_INTERVAL_MS);
   Serial.println("===== 开始采集 =====\n");
@@ -304,6 +307,8 @@ void setup() {
 
 void loop() {
   wifi_ensure();
+  // 第3周：按键轮询（离线可用，不依赖 WiFi）
+  button_poll();
   if (WiFi.status() == WL_CONNECTED) {
     ntp_ensure();
     control_poll();

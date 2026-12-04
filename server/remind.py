@@ -110,6 +110,19 @@ def ensure_schema(conn) -> None:
              config_version INTEGER,
              detail TEXT)"""
     )
+    # 第12周（补齐）：多源交互增量。每一轮把"当时看到的事实集合"快照下来，
+    # 下一轮与它对比就能如实说出"这轮比上轮新增/消失了哪些事实"，
+    # 而不是靠一句"展示了增量"的口头声明。
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS reminder_rounds (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             device_mac TEXT NOT NULL,
+             channel TEXT NOT NULL,
+             t_server_ms INTEGER NOT NULL,
+             fact_keys TEXT NOT NULL,
+             fact_count INTEGER NOT NULL,
+             source_json TEXT NOT NULL DEFAULT '{}')"""
+    )
     conn.commit()
 
 
@@ -282,11 +295,27 @@ def apply_pref(conn, device_mac, channel, action, note=None,
     from_value = cur["value"] if cur is not None else DEFAULT_PREF
 
     if action == "restore":
-        # 恢复默认：清掉设备级（或全局）记录，回到 DEFAULT_PREF。
+        # 恢复默认：清掉"本轮"的偏好记录，回到 DEFAULT_PREF。
+        #
+        # 关键：不能只删设备级那一行就宣布成功。get_pref 会回落到全局 '*'，
+        # 如果全局正好是 off，删掉设备行之后生效值仍然是 off——接口却返回
+        # restored=True，这就是"假成功"。所以删完要复核一次生效值：
+        # 若仍不是默认，说明拦住它的是全局偏好，一并清掉（用户要的是
+        # "以后按默认规则提醒"，全局关闭显然不是默认）。
         conn.execute("DELETE FROM reminder_prefs WHERE device_mac=? AND channel=?",
                      (device_mac, channel))
-        to_value = DEFAULT_PREF
-        until = None
+        conn.commit()
+        remain = get_pref(conn, device_mac, channel)
+        cleared_global = False
+        if remain is not None and remain["value"] != DEFAULT_PREF \
+                and device_mac != _GLOBAL:
+            conn.execute("DELETE FROM reminder_prefs WHERE device_mac=? AND channel=?",
+                         (_GLOBAL, channel))
+            conn.commit()
+            cleared_global = True
+            remain = get_pref(conn, device_mac, channel)
+        to_value = remain["value"] if remain is not None else DEFAULT_PREF
+        until = remain["until_ms"] if remain is not None else None
         version = prev + 1
         conn.execute(
             """INSERT INTO reminder_pref_log
@@ -294,14 +323,17 @@ def apply_pref(conn, device_mac, channel, action, note=None,
                 config_version, prev_version, source, reason)
                VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (now, device_mac, channel, "restore", from_value, to_value,
-             version, prev, source, (note or "restore_default")[:200]),
+             version, prev, source,
+             (note or "restore_default")[:200]
+             + (";cleared_global" if cleared_global else "")),
         )
         conn.commit()
         record_feedback(conn, device_mac, "restore_default", channel=channel,
                         detail=(note or "恢复默认"[:80]), now=now)
         return {"action": action, "value": to_value, "until_ms": until,
                 "config_version": version, "prev_version": prev,
-                "restored": True}
+                "restored": to_value == DEFAULT_PREF and until is None,
+                "cleared_global": cleared_global}
     # 非 restore：写入/覆盖该键的偏好行
     if action == "later":
         to_value = "snooze"
@@ -363,6 +395,89 @@ def record_feedback(conn, device_mac, verb, channel="vision_ask",
          (detail or "")[:200]),
     )
     conn.commit()
+
+
+# ---------------------------------------------------------------- 多源交互增量
+def increment(conn, device_mac, channel="vision_ask", now=None):
+    """第12周（补齐）：多源交互增量 —— 本轮相对上一轮新增/消失了哪些事实。
+
+    口径：
+      - 事实来自第11周的三层上下文（context.derive 的 L2 派生状态），
+        每条事实带 key/value/layer/证据来源；
+      - 每轮把事实集合快照进 reminder_rounds，下一次调用与"上一轮"对比；
+      - 只报告差异，不臆造"增量"；没有上一轮时增量 = 本轮全部事实（first_round=true）。
+    返回 {first_round, added[], removed[], unchanged, by_source{}, round_id}。
+    """
+    import context as _context  # 局部导入：避免模块级循环依赖
+    ensure_schema(conn)
+    now = now_ms() if now is None else now
+    mac = (device_mac or _GLOBAL).strip().upper() if device_mac else _GLOBAL
+
+    ctx = _context.derive(conn, mac, now=now)
+    facts = ctx.get("facts") or []
+    items = []
+    by_source = {}
+    for f in facts:
+        key = "%s|%s" % (f.get("key"), f.get("value"))
+        src = "推断" if f.get("layer") == "inference" else "观测"
+        items.append({"key": f.get("key"), "value": f.get("value"),
+                      "layer": f.get("layer"), "source": src,
+                      "updated_ms": f.get("updated_ms")})
+        by_source[src] = by_source.get(src, 0) + 1
+    keys_now = sorted("%s|%s" % (i["key"], i["value"]) for i in items)
+
+    prev = conn.execute(
+        "SELECT * FROM reminder_rounds WHERE device_mac=? AND channel=?"
+        " ORDER BY id DESC LIMIT 1", (mac, channel)).fetchone()
+    prev_keys = []
+    if prev is not None:
+        try:
+            import json as _json
+            prev_keys = _json.loads(prev["fact_keys"] or "[]")
+        except ValueError:
+            prev_keys = []
+
+    added = [k for k in keys_now if k not in prev_keys]
+    removed = [k for k in prev_keys if k not in keys_now]
+
+    import json as _json
+    cur = conn.execute(
+        "INSERT INTO reminder_rounds (device_mac, channel, t_server_ms,"
+        " fact_keys, fact_count, source_json) VALUES (?,?,?,?,?,?)",
+        (mac, channel, now, _json.dumps(keys_now, ensure_ascii=False),
+         len(keys_now), _json.dumps(by_source, ensure_ascii=False)))
+    conn.commit()
+
+    def _split(keys):
+        out = []
+        for k in keys:
+            kk, _, vv = k.partition("|")
+            out.append({"key": kk, "value": vv})
+        return out
+
+    return {
+        "device_mac": mac,
+        "channel": channel,
+        "rule_version": RULE_VERSION,
+        "first_round": prev is None,
+        "round_id": cur.lastrowid,
+        "t_server_ms": now,
+        "facts": items,
+        "added": _split(added),
+        "removed": _split(removed),
+        "unchanged": len(keys_now) - len(added),
+        "by_source": by_source,
+        "answer": (
+            "多源交互增量（规则版本 %s）：本轮共 %d 条事实（观测 %d / 推断 %d）；"
+            "相对上一轮新增 %d 条、消失 %d 条。"
+            % (RULE_VERSION, len(items), by_source.get("观测", 0),
+               by_source.get("推断", 0), len(added), len(removed))
+            if prev is not None else
+            "多源交互增量（规则版本 %s）：首轮，共 %d 条事实（观测 %d / 推断 %d）。"
+            % (RULE_VERSION, len(items), by_source.get("观测", 0),
+               by_source.get("推断", 0))
+        ),
+    }
 
 
 # ---------------------------------------------------------------- 审计查询

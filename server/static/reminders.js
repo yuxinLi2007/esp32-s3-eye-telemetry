@@ -135,6 +135,20 @@
         .map(([k, n]) => (VERB_LABEL[k] || k) + ' ' + n + ' 次').join('、');
       fbLine.textContent = '用户反馈：' + (fbText || '暂无');
       cmp.appendChild(fbLine);
+      // 第12周（补齐）：多源交互增量 —— 本轮相对上一轮新增/消失了哪些事实
+      try {
+        const ir = await fetch(api('/api/v1/reminders/increment') +
+          (devs.length ? '?device_mac=' + encodeURIComponent(devs[0].device_mac) : ''),
+          { cache: 'no-store' });
+        if (ir.ok) {
+          const ij = await ir.json();
+          const incLine = document.createElement('div');
+          incLine.className = 'src-answer';
+          incLine.id = 'remind_increment';
+          incLine.textContent = ij.answer || '';
+          cmp.appendChild(incLine);
+        }
+      } catch (e) { /* 增量拿不到不影响其它 */ }
       PANEL.appendChild(cmp);
 
       // ---- 最近反馈与触发日志（供当堂验证：重放不重复触发） ----

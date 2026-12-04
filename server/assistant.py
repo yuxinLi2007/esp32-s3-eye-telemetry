@@ -727,6 +727,23 @@ def status_answer(conn):
     return "%s指令 %s 当前状态：%s。" % (kind, rid, c["state_text"])
 
 
+def _sync_reminder_ctx(conn, context_id):
+    """第12周（补齐）：把提醒偏好的最新生效值写进会话短期上下文。
+
+    权威仍是 reminder_prefs 表；这里只让同一会话的下一轮能立刻读到
+    "我刚关过提醒"，不必等客户端再问一次接口。写不进上下文不影响功能本身。
+    """
+    try:
+        mac = _latest_mac(conn) or remind._GLOBAL
+        p = remind.get_pref(conn, mac, "vision_ask")
+        task_context.set_reminder(
+            context_id,
+            p["value"] if p else remind.DEFAULT_PREF,
+            p["config_version"] if p else None)
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- 对外入口
 def _observe_active_terminal(conn, ctx):
     """懒结算：会话里挂着的采集指令若已进终态，记录完成延迟并清空 active。
@@ -958,6 +975,10 @@ def chat(conn, text, context_id=None):
                     "command": None, "error_code": None}
 
     intent, answer, command, error_code = _answer(conn, ctx, text, devices, t0)
+
+    if ctx is not None and str(intent.get("action", "")).startswith("remind_"):
+        # 第12周（补齐）：偏好变更后立即更新会话短期上下文（本轮选择立即可读）
+        _sync_reminder_ctx(conn, ctx["context_id"])
 
     if ctx is not None:
         ttff = commands.now_ms() - t0

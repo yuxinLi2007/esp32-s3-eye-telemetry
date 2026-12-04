@@ -638,6 +638,15 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
 - **当堂验证口径**：① 同一事件重放不重复触发提醒；② 用户关闭后不继续打扰
   （新帧 `ask_note=pref_off`，之前未答的询问照常保留）；③ 能查看并清除本轮偏好
   （`GET /api/v1/reminders/prefs` 匿名可查；"恢复默认提醒"/`restore` 清除并留档）。
+- **短期上下文更新（补齐）**：说"这次不用提醒 / 稍后再说 / 恢复默认"后，当前会话的
+  短期上下文立即写入这次选择（`/api/v1/voice/context` 的 `reminder` 字段与
+  `reminder_pref` 事件）。权威仍是 `reminder_prefs` 表，上下文只是本会话的短期记忆。
+- **多源交互增量（补齐）**：`GET /api/v1/reminders/increment?device_mac=…` 把第11周
+  三层上下文的事实集合按轮快照（`reminder_rounds`），下次调用如实报出"相对上一轮
+  新增/消失"的事实与按来源（观测/推断）的计数，并给出人话。
+- **恢复默认的真实性（修复）**：restore 不再只删设备级一行——删完复核生效值，
+  若被全局 `*` 的 off 拦住就一并清掉全局并记录 `cleared_global`，
+  避免"返回 restored=True 而实际仍关闭"的假成功。
 - **接口**：`GET /api/v1/reminders/prefs`（查看）、`POST /api/v1/reminders/prefs`
   （`action=off|on|later|restore`，需 CONTROL_TOKEN）、`GET .../feedback`（反馈记录）、
   `GET .../events`（触发/去重日志）、`GET .../report`（前后对照：偏好变更前的提醒次数 /
@@ -654,6 +663,37 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
   （A1 触发 / A2 重放去重 / A3 关闭 / A4 不打扰+对照 / A5 稍后 / A6 拦截 /
   A7 恢复默认 / A8 恢复后提醒 / A9 纠正 / A10 确认 / A11 忽略+冷却 / A12 冷却拦截 /
   B1 查看 / B2 语音查看 / B3 去重日志 / B4 前后对照）。
+
+### 运行位置清单与本地推理（第13周）
+
+本周问题：哪些功能在设备端运行，哪些依赖网络，断开外网后还能完成什么？
+
+| 方法 | 路径 | 鉴权 | 作用 |
+|---|---|---|---|
+| GET | `/api/v1/capability` | 匿名 | 运行位置清单 + 本地/联网能力表 + 本地推理实测耗时 |
+| POST | `/api/v1/snapshots/{id}/analyze` | `X-Control-Token` | 推理（引擎按 `VISION_ENGINE` 路由：external / local / replay） |
+
+- **三层位置如实列明**（可查询、不是文档口号）：
+  - `device`（板端）：传感器采集、采样循环/环形缓冲、按键+LED、NTP；
+  - `edge`（近端边缘）：浏览器界面、**本地规则推理基线**；
+  - `server`：入库、指令状态机、图像通道、提醒、离线判定；
+  - `external`：LLM / ASR / TTS / 外部视觉模型（未配置即 `available=false`）。
+- **断网后仍运行**：外部服务全部不可用时，`/analyze` 走本地规则引擎
+  （`local_infer.py`：亮度/对比度/边缘能量，纯本地无网络），照常给出结构化结果；
+  外部模型配置后自动改走真实模型（`auto` 优先外部）。
+- **不冒充端侧模型**：本地结果固定 `source=local`、`engine=local_rule`、
+  `location=edge`、`target_device=pending`；人话答复固定带
+  "运行位置：近端边缘；目标设备验收待补"。**它是规则基线，不是机器学习模型。**
+- **性能记录是实测值**：每次本地推理把真实耗时写进 `infer_perf`，
+  `/api/v1/capability` 的 `perf.local_infer` 给 p50/p95，不用估计值充数。
+- **能力不可用提示**：清单与答复都列明"当前不可用的外部能力"，
+  界面（`capability.js`）逐项显示 可用/不可用，不假装在线。
+- **未重建独立平台**：复用既有 snapshots / vision / commands / remind 通道，
+  只加一列引擎路由与一个只读清单接口。
+- **验收**：`python -m pytest test_week13_local.py -q`（19 项）；
+  `python tools/demo_week13.py --origin http://127.0.0.1:8001`（28 项真实 HTTP 验收）。
+- **诚实边界**：目标设备（板端模型）尚未接入，本周完成的是**近端边缘**验证；
+  端侧推理验收待补，不能用本地规则输出替代。
 
 ### 数据契约
 
@@ -737,7 +777,7 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
 
 ```bash
 cd server
-python -m pytest test_ingest.py test_commands.py -q   # 104 项（27 + 80，第1周+第2周）
+python -m pytest -q                       # 全量 271 项（含第12/13周补齐：test_week12_extra / test_week13_local）
 node tools/ui_check.mjs                   # 对着真实服务端跑界面脚本
 node tools/ui_check.mjs --origin http://127.0.0.1:8001
 python tools/command_sim.py --url http://127.0.0.1:8002   # 端到端 162 项断言

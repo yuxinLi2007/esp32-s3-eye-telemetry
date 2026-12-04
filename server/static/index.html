@@ -89,6 +89,12 @@
   pre.json { margin:0; padding:8px; background:#f0f0f0; border-radius:6px;
              overflow:auto; max-height:240px; font-size:11px; }
   .prov { }
+  /* 第13周：运行位置清单 */
+  .cap-row { display:grid; grid-template-columns:150px 84px 56px 1fr; gap:8px;
+             align-items:center; font-size:12px; padding:2px 0; }
+  .cap-fn { font-weight:600; }
+  .cap-detail { color:var(--dim); }
+  .src-head { font-size:12px; color:var(--dim); margin:14px 0 6px; }
 </style>
 </head>
 <body>
@@ -98,6 +104,16 @@
 
 <div class="wrap">
   <section class="cards" id="cards"></section>
+
+  <!-- 第13周：运行位置清单与本地/联网能力表（断网后还剩什么，可查可见）。
+       capability.js 负责渲染与刷新（自带 5s 轮询）。 -->
+  <section class="srcwrap" id="cap_section">
+    <div class="src-head">运行位置与能力（第13周）
+      <span class="src-sub">板端 / 近端边缘 / 服务器 / 外部服务 · 本地规则推理标"非模型"</span>
+      <button class="btn mini" id="cap_refresh" title="手动刷新能力清单">刷新</button>
+    </div>
+    <div id="cap_panel">加载中…</div>
+  </section>
 
   <!-- 第10周：多源独立状态页（观测时刻 vs 接收时刻；未尝试/失败/成功/陈旧）。
        sources.js 负责渲染与刷新（自带 5s 轮询，不动既有轮询间隔）。 -->
@@ -829,5 +845,6 @@ window.DASH = {
 <script src="commands.js"></script>
 <script src="sources.js"></script>
 <script src="reminders.js"></script>
+<script src="capability.js"></script>
 </body>
 </html>

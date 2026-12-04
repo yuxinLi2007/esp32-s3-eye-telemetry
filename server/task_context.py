@@ -86,6 +86,11 @@ def _new(context_id: str) -> dict:
         "cancelled": False,
         "log": [],             # [{t, event, request_id?}]
         "timing": {},          # 最近一次任务：{ttff_ms, t_done_ms, latency_ms}
+        # 第12周：本会话最近一次"提醒偏好"变更（短期上下文）。
+        # 只存"这一轮选择"的事实，权威来源仍是服务端 reminder_prefs 表；
+        # 这里存在的意义是让同一会话的后续轮次能立刻读到"我刚关过提醒"，
+        # 不必等一次网络往返，也不会把偏好复制成第二份权威。
+        "reminder": None,      # {value, config_version, t_ms}
     }
 
 
@@ -202,6 +207,23 @@ def observe_terminal(context_id: str, request_id: str,
     c["active"] = None
 
 
+def set_reminder(context_id: str, value: str, config_version: int | None = None,
+                 note: str | None = None) -> None:
+    """第12周：把"用户刚做过的提醒偏好选择"写进短期上下文。
+
+    这不是偏好的权威存储（权威在 reminder_prefs 表），只是本会话的短期记忆：
+    同一会话下一轮可以直接读到"我刚才说了不用提醒"。
+    """
+    c = get(context_id)
+    if c is None:
+        return
+    c["reminder"] = {"value": value, "config_version": config_version,
+                     "note": (note or "")[:80], "t_ms": _now_ms()}
+    log_event(context_id, "reminder_pref", detail="%s cfgv=%s"
+              % (value, config_version))
+    c["last_ms"] = _now_ms()
+
+
 def public_view(context_id: str) -> dict | None:
     """可供接口返回的视图：不暴露内部对象引用。"""
     c = get(context_id)
@@ -216,4 +238,5 @@ def public_view(context_id: str) -> dict | None:
         "cancelled": c["cancelled"],
         "log": list(c["log"]),
         "timing": dict(c["timing"]),
+        "reminder": dict(c["reminder"]) if c.get("reminder") else None,
     }

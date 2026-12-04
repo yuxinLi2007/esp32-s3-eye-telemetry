@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import assistant
+import capability
 import commands
 import context
 import db
@@ -434,6 +435,19 @@ def reminders_report(device_mac: str | None = None, conn=Depends(get_conn)):
     mac = device_mac.strip().upper() if device_mac else None
     return {"ok": True, "server_time_ms": int(time.time() * 1000),
             "report": remind.report(conn, device_mac=mac)}
+
+
+@app.get("/api/v1/reminders/increment")
+def reminders_increment(device_mac: str | None = None, conn=Depends(get_conn)):
+    """第12周（补齐）：多源交互增量 —— 本轮相对上一轮新增/消失的事实。"""
+    return {"ok": True, **remind.increment(conn, device_mac)}
+
+
+# ============================================================ 第13周：运行位置清单
+@app.get("/api/v1/capability")
+def capability_get(conn=Depends(get_conn)):
+    """哪些功能在设备端/边缘/服务器/外部运行，断网后还剩什么（可查询的事实）。"""
+    return capability.inventory(conn)
 
 
 # ============================================================ 第2周：远程采集指令

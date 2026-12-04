@@ -22,6 +22,7 @@ from datetime import datetime
 
 import httpx
 
+import local_infer
 import snapshots
 
 # ---------------------------------------------------------------- 配置（环境变量）
@@ -45,6 +46,11 @@ VISION_LOW_SCORE = float(os.environ.get("VISION_LOW_SCORE", "0.45") or 0.45)
 VISION_REPLAY_SCORE = float(os.environ.get("VISION_REPLAY_SCORE", "0.55") or 0.55)
 VISION_REPLAY_LABEL = (os.environ.get("VISION_REPLAY_LABEL", "") or "").strip()
 VISION_REPLAY_MODEL = "replay-rule-1"
+
+# 第13周：推理引擎路由。auto = 外部模型已配置就用外部；否则用本地规则基线；
+# 都不行才退回回放（回放只在没有 Pillow 的极端环境出现，且明确标注）。
+# 三条路径都会在结果里写入 source / engine / location，界面与答复据此如实标注。
+VISION_ENGINE = os.environ.get("VISION_ENGINE", "auto").strip().lower() or "auto"
 
 # 第9周：主动询问（"画面不可用 → 要重拍吗？"）的冷却时间：用户最近一次选择
 # "忽略"之后，冷却期内不再对任何新画面自动发起询问（拒绝后不反复打扰）。
@@ -232,8 +238,25 @@ def list_inferences(conn, limit=50, request_id=None):
     return [dict(r) for r in rows]
 
 
+def _pick_engine():
+    """选推理引擎：external（外部真实模型）/ local（本地规则基线）/ replay（回放）。
+
+    优先级按"证据强度"：真实模型 > 本地真实计算 > 回放（明确不计证据）。
+    VISION_ENGINE 可强制指定，用于复现与对照实验。
+    """
+    forced = (VISION_ENGINE or "auto").lower()
+    if forced in ("external", "local", "replay"):
+        return forced
+    if VISION_BASE_URL:
+        return "external"
+    if local_infer.available():
+        return "local"
+    return "replay"
+
+
 def _view(row):
     """推理结果对外视图：结构化的"标签+分数+拒识+版本+来源"。"""
+    source = row["source"]
     return {
         "id": row["id"],
         "snapshot_id": row["snapshot_id"],
@@ -244,8 +267,14 @@ def _view(row):
         "score": row["score"],
         "rejected": bool(row["rejected"]),
         "model_version": row["model_version"],
-        "source": row["source"],
-        "playback": row["source"] == "replay",
+        "source": source,
+        "playback": source == "replay",
+        # 第13周：运行位置如实标注（外部服务 / 近端边缘 / 回放）
+        "engine": {"model": "external", "local": "local_rule",
+                   "replay": "replay"}.get(source, source),
+        "location": {"model": "external", "local": "edge",
+                     "replay": "replay"}.get(source, source),
+        "target_device": "pending" if source == "local" else None,
         "latency_ms": row["latency_ms"],
         "t_server_ms": row["t_server_ms"],
         "error_code": row["error_code"],
@@ -280,7 +309,8 @@ def analyze_snapshot(conn, snapshot, task="usability", *, force=False,
     t0 = now_ms()
     status, label, score, rejected, version, source, err_code, err_msg = (
         "ok", None, None, False, None, "model", None, None)
-    if VISION_BASE_URL:
+    engine = _pick_engine()
+    if engine == "external" and VISION_BASE_URL:
         try:
             parsed = (model or _call_model)(data, task)
             label = parsed["label"]
@@ -292,6 +322,31 @@ def analyze_snapshot(conn, snapshot, task="usability", *, force=False,
         except VisionError as exc:
             status, err_code, err_msg = "error", exc.code, exc.message
             label, score, version, source = None, None, None, "model"
+    elif engine == "external" and not VISION_BASE_URL:
+        # 显式要求外部模型但没配置：如实报不可用，不偷偷换引擎
+        status, err_code = "error", "model_unavailable"
+        err_msg = "VISION_ENGINE=external 但未配置 VISION_BASE_URL"
+        source = "model"
+    elif engine == "local":
+        try:
+            parsed = local_infer.classify(data, task, conn=conn, now=now)
+            label, score = parsed["label"], parsed["score"]
+            rejected, version, source = False, parsed["model_version"], "local"
+            status = "ok"
+        except local_infer.LocalInferUnavailable as exc:
+            if VISION_ENGINE == "local":
+                # 显式要求本地引擎却跑不起来：如实报错，不用回放冒充
+                status, err_code, err_msg = ("error", "local_infer_unavailable",
+                                             str(exc))
+                label, score, version, source = None, None, None, "local"
+            else:
+                # auto 模式：本地解不了这张图 → 退回回放，并在结果里说明原因。
+                # 回放本身有明确标注，不会被读成真实推理。
+                parsed = _replay_infer(data, task)
+                label, score = parsed["label"], parsed["score"]
+                rejected, version, source = False, parsed["model_version"], "replay"
+                err_code = "local_fallback:%s" % exc
+                err_msg = None
     else:
         parsed = _replay_infer(data, task)
         label, score = parsed["label"], parsed["score"]
@@ -376,7 +431,9 @@ def _fmt_clock(ms):
     return datetime.fromtimestamp(ms / 1000).strftime("%H:%M:%S")
 
 
-SOURCE_TEXT = {"model": "真实模型推理", "replay": "回放标注（非真实推理，仅界面演示）"}
+SOURCE_TEXT = {"model": "真实模型推理",
+               "local": "本地规则基线（近端边缘，非模型）",
+               "replay": "回放标注（非真实推理，仅界面演示）"}
 LABEL_TEXT = {"usable": "可用", "occluded": "遮挡", "blurred": "模糊",
               "unknown": "未知", "rejected": "无法判断"}
 
@@ -400,6 +457,9 @@ def human_line(inference, corrected=None, captured_ms=None):
         return ("画面识别失败（%s）：%s。"
                 % (inference["error_code"], inference["error_message"] or "模型无输出"))
     base = "（%s）" % src
+    if inference["source"] == "local":
+        # 第13周：近端边缘验证必须自带"目标设备待补"的口径，不允许被读成端侧模型
+        base += "（运行位置：近端边缘；目标设备验收待补）"
     label = corrected if corrected is not None else inference["label"]
     label_disp = _label_human(label)
     score = inference["score"]

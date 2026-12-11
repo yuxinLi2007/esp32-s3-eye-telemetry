@@ -1,0 +1,1048 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-S3-EYE 遥测</title>
+<style>
+  :root {
+    --bg:#0e1116; --panel:#161b22; --line:#2a3038; --fg:#e6edf3; --dim:#8b949e;
+    --ok:#2ea043; --warn:#d29922; --crit:#da3633; --info:#388bfd;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  h3 { margin:0 0 8px; font-size:13px; font-weight:600; color:var(--dim);
+       text-transform:uppercase; letter-spacing:.06em; }
+  .wrap { max-width:1400px; margin:0 auto; padding:0 16px 48px; }
+
+  /* 报警条：整页最显眼的位置，状态不能靠用户自己从图表里猜 */
+  #alarm { padding:14px 16px; font-size:15px; font-weight:600; display:flex;
+           gap:12px; align-items:baseline; border-bottom:1px solid var(--line); }
+  #alarm .sub { font-size:12px; font-weight:400; opacity:.85; }
+  .a-ok   { background:#0d2a17; color:#7ee787; }
+  .a-warn { background:#3a2d08; color:#f0c674; }
+  .a-crit { background:#4a1512; color:#ff9d97; }
+  /* 主动停止不是故障。用中性蓝而不是绿：绿色会被读成"一切正常"，
+     但此刻数据确实是断的，只是原因已知。 */
+  .a-info { background:#0d2137; color:#79c0ff; }
+
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+           gap:10px; margin:16px 0; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+          padding:10px 12px; }
+  .card .k { font-size:11px; color:var(--dim); }
+  .card .v { font-size:20px; font-weight:600; margin-top:2px; }
+  .card .u { font-size:11px; color:var(--dim); font-weight:400; margin-left:2px; }
+  .card.bad .v { color:var(--crit); }
+  .card.warn .v { color:var(--warn); }
+
+  section { margin:20px 0; }
+  .chartbox { position:relative; background:var(--panel); border:1px solid var(--line);
+              border-radius:8px; padding:10px 12px 6px; margin-bottom:12px; }
+  canvas { width:100%; display:block; cursor:crosshair; }
+
+  .prov { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+          padding:12px; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; font-size:12px; }
+  .kv .k { color:var(--dim); }
+  .kv .v { word-break:break-all; }
+
+  .tablewrap { max-height:340px; overflow:auto; border:1px solid var(--line);
+               border-radius:8px; background:var(--panel); }
+  table { border-collapse:collapse; width:100%; font-size:12px; }
+  th,td { padding:5px 10px; text-align:right; white-space:nowrap;
+          border-bottom:1px solid var(--line); }
+  th { position:sticky; top:0; background:#1c2229; color:var(--dim); font-weight:600;
+       text-align:right; z-index:1; }
+  td.l,th.l { text-align:left; }
+  tr.peer td { background:#14181d; }  /* 不同批次隔行，来源边界可见 */
+
+  .badge { display:inline-block; padding:1px 6px; border-radius:10px; font-size:11px;
+           line-height:16px; }
+  .b-ntp_fresh   { background:#0d2a17; color:#7ee787; }
+  .b-ntp_stale   { background:#3a2d08; color:#f0c674; }
+  .b-ntp_expired { background:#3d2408; color:#ffa657; }
+  .b-unsynced    { background:#4a1512; color:#ff9d97; }
+
+  .controls { display:flex; gap:10px; align-items:center; margin:16px 0 0;
+              color:var(--dim); font-size:12px; flex-wrap:wrap; }
+  select { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+           border-radius:6px; padding:4px 8px; font:inherit; }
+  .btn { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+         border-radius:6px; padding:4px 12px; font:inherit; cursor:pointer; }
+  .btn:hover:not(:disabled) { border-color:var(--dim); }
+  .btn:disabled { opacity:.35; cursor:default; }
+  .btn.go   { border-color:var(--ok);   color:#7ee787; }
+  .btn.halt { border-color:var(--crit); color:#ff9d97; }
+  #ctl_state { color:var(--fg); }
+  #refreshed { margin-left:auto; }
+  .note { color:var(--dim); font-size:11px; margin-top:6px; }
+  .tip { position:absolute; pointer-events:none; background:#1c2229; border:1px solid var(--line);
+         border-radius:6px; padding:6px 8px; font-size:11px; display:none; z-index:5;
+         white-space:pre; }
+
+  /* ---- 第5周：摄像头抓拍面板 ---- */
+  .cambox { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr); gap:12px; }
+  @media (max-width:820px) { .cambox { grid-template-columns:1fr; } }
+  .cam-main { position:relative; background:var(--panel); border:1px solid var(--line);
+              border-radius:8px; padding:10px; min-height:180px;
+              display:flex; align-items:center; justify-content:center; }
+  .cam-main img { max-width:100%; max-height:420px; display:block; border-radius:6px; }
+  .cam-empty { color:var(--dim); font-size:12px; text-align:center; padding:28px 10px; }
+  .cam-thumbs { display:grid; grid-template-columns:repeat(auto-fill,minmax(96px,1fr));
+                gap:8px; align-content:start; max-height:420px; overflow:auto; }
+  .cam-thumbs button { padding:0; border:1px solid var(--line); border-radius:6px;
+                       background:#0d1116; cursor:pointer; overflow:hidden; }
+  .cam-thumbs button.sel { border-color:var(--info); }
+  .cam-thumbs img { width:100%; display:block; aspect-ratio:4/3; object-fit:cover; }
+  .cam-thumbs .meta { font-size:10px; color:var(--dim); padding:2px 3px; }
+
+  /* ---- 第4周：自然语言助手 ---- */
+  .nl-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .nl-row input[type=text] { width:auto; flex:1 1 420px; min-width:240px; padding:7px 10px; }
+  .nl-row select { flex:0 0 auto; }
+  .nl-answer { margin-top:10px; padding:10px 12px; border-radius:8px;
+               border:1px solid var(--line); background:#0d1116; white-space:pre-wrap; }
+  .nl-answer.ok  { border-color:var(--ok); }
+  .nl-answer.bad { border-color:var(--warn); }
+  .nl-answer.err { border-color:var(--crit); }
+  .nl-meta { color:var(--dim); font-size:11px; margin-top:8px; }
+  .nl-chip { display:inline-block; padding:1px 7px; border-radius:10px; font-size:11px;
+             background:#0d2137; color:#79c0ff; margin-right:6px; }
+  .nl-chip.write { background:#3a2d08; color:#f0c674; }
+  .nl-chip.read  { background:#0d2a17; color:#7ee787; }
+  .nl-chip.err   { background:#4a1512; color:#ff9d97; }
+  .nl-json { margin-top:8px; max-height:260px; overflow:auto; background:#0d1116;
+             border:1px solid var(--line); border-radius:8px; padding:8px;
+             font-size:11px; color:var(--dim); white-space:pre; }
+  .nl-examples button { margin:0 6px 6px 0; }
+  .nl-table td, .nl-table th { text-align:left; }
+
+  /* ---- 第2周：远程指令面板 ---- */
+  .cmdrow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+  .cmdrow label { color:var(--dim); }
+  input[type=text], input[type=number] { background:#0d1116; color:var(--fg);
+      border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; }
+  input[type=text] { width:170px; }
+  input[type=number] { width:86px; }
+  .btn.op { border-color:var(--info); color:#79c0ff; }
+  .btn.danger { border-color:var(--crit); color:#ff9d97; }
+  .b-pending   { background:#3a2d08; color:#f0c674; }
+  .b-claimed,
+  .b-running   { background:#0d2137; color:#79c0ff; }
+  .b-done      { background:#0d2a17; color:#7ee787; }
+  .b-failed,
+  .b-timeout   { background:#4a1512; color:#ff9d97; }
+  .b-expired   { background:#3d2408; color:#ffa657; }
+  .b-cancelled { background:#21262d; color:#8b949e; }
+  .bar { position:relative; height:6px; width:70px; background:#21262d;
+         border-radius:3px; overflow:hidden; }
+  .bar > i { display:block; height:100%; background:var(--info); }
+  .cmd-detail { background:var(--panel); border:1px solid var(--line); border-radius:8px;
+                padding:12px; margin-top:12px; }
+  .cmd-detail h3 { margin:14px 0 6px; }
+  .tl { list-style:none; margin:0; padding:0; font-size:11px; color:var(--dim); }
+  .tl li { padding:3px 0; border-bottom:1px dotted #21262d; }
+  .tl b { color:var(--fg); font-weight:600; }
+  pre.json { margin:0; padding:8px; background:#0d1116; border:1px solid var(--line);
+             border-radius:6px; overflow:auto; max-height:240px; font-size:11px; }
+  td.mismatch { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body>
+<div id="alarm" class="a-crit">正在连接服务端 …</div>
+
+<div class="wrap">
+  <div class="controls">
+    <span>窗口</span>
+    <select id="limit">
+      <option value="1000">最近 1000 个样本（约 1 分钟）</option>
+      <option value="3000" selected>最近 3000 个样本（约 3 分钟）</option>
+      <option value="10000">最近 10000 个样本（约 10 分钟）</option>
+    </select>
+    <button class="btn go"   id="btn_start">开始采集</button>
+    <button class="btn halt" id="btn_stop">停止采集</button>
+    <span id="ctl_state"></span>
+    <span id="refreshed"></span>
+  </div>
+
+  <section class="cards" id="cards"></section>
+
+  <section>
+    <h3>数据来源（最近一批）</h3>
+    <div class="prov" id="prov"></div>
+  </section>
+
+  <section>
+    <h3>自然语言助手（第4周）</h3>
+    <div class="prov">
+      <div class="nl-row">
+        <input type="text" id="nl_text" maxlength="500" spellcheck="false"
+               placeholder="用一句话说，例如：帮我看看上次的数据 / 重新采集 40 次，间隔 50 毫秒">
+        <select id="nl_engine" title="意图翻译引擎">
+          <option value="auto" selected>自动（有模型用模型，否则规则）</option>
+          <option value="rules">规则（离线，不联网）</option>
+          <option value="llm">大模型（失败也降级）</option>
+        </select>
+        <button class="btn op" id="nl_ask">发送</button>
+      </div>
+      <div class="nl-row" style="margin-top:8px">
+        <label>目标设备</label>
+        <input type="text" id="nl_mac" spellcheck="false" placeholder="留空 = 唯一已知设备">
+        <label>最长等待</label>
+        <input type="number" id="nl_wait" value="12" min="0" max="120" step="1" style="width:70px">
+        <span class="note">秒（仅"重新采集"用；到了还没回就如实报，不伪造新数据）</span>
+      </div>
+      <div class="nl-examples" id="nl_examples" style="margin-top:10px"></div>
+      <div class="note" id="nl_engine_note"></div>
+      <div id="nl_out"></div>
+    </div>
+  </section>
+
+  <section>
+    <h3>语音助手 · 按键说话与播报（第5周）</h3>
+    <div class="prov">
+      <div class="nl-row">
+        <button class="btn go" id="vc_rec">● 开始说话</button>
+        <span class="note" id="vc_clock">点一次开始录音，再点一次结束</span>
+        <label>播报落点</label>
+        <select id="vc_where" title="板子没有喇叭，默认在电脑浏览器播放">
+          <option value="pc_browser" selected>电脑浏览器（默认）</option>
+          <option value="board_speaker">板上外接喇叭 board_speaker（本轮未实现，仅留接口）</option>
+        </select>
+      </div>
+      <div class="nl-row" style="margin-top:8px">
+        <label>识别 / 合成</label>
+        <select id="vc_engine" title="没有语言服务 key 时用 stub 走离线链路">
+          <option value="auto" selected>自动（有服务用服务，否则 stub）</option>
+          <option value="service">强制走授权语言服务</option>
+          <option value="stub">离线 stub（不联网，本地合成）</option>
+        </select>
+        <label>或上传一段现成 WAV</label>
+        <input type="file" id="vc_file" accept="audio/wav,.wav">
+      </div>
+      <div class="nl-row" style="margin-top:8px">
+        <button class="btn go" id="vc_enable" type="button">▶ 启用电脑播报</button>
+        <span class="note" id="vc_auto_status">未启用：板端语音不会自动出声（板子仍会在屏上“可视播报”）</span>
+      </div>
+      <div id="vc_auto_list"></div>
+      <div class="nl-row" id="vc_stub_row" style="margin-top:8px; display:none">
+        <label>离线演示文本</label>
+        <input type="text" id="vc_stub" maxlength="500" value="查看上次数据">
+        <button class="btn op" id="vc_stub_last" type="button">查看上次数据</button>
+        <button class="btn op" id="vc_stub_new" type="button">重新采集一次</button>
+      </div>
+      <div class="note" id="vc_info"></div>
+      <div class="nl-examples" id="vc_states" style="margin-top:10px"></div>
+      <div id="vc_out"></div>
+      <audio id="vc_audio" style="display:none"></audio>
+    </div>
+    <div class="tablewrap" style="margin-top:10px">
+      <table>
+        <thead><tr>
+          <th class="l">服务端收到</th><th class="l">来源</th><th class="l">识别文本</th>
+          <th class="l">意图</th><th class="l">回答</th><th>合成</th>
+          <th class="l">播报落点</th><th class="l">已播报</th>
+        </tr></thead>
+        <tbody id="vc_tbody"></tbody>
+      </table>
+    </div>
+    <div class="note">
+      播报分两层，两层同时存在（板子没有喇叭、ESP32-S3 也没有内置 DAC）：
+      ① 默认层——电脑浏览器播放：点上面的「启用电脑播报」，板子说完话并出结果后，
+      这台电脑会自动播报，并在真的播完（onended）后回一条回执，服务端才记「已播报=是」。
+      没回执就是「未确认播完」——绝不假装播过了。
+      ② 始终可用层——板端 LCD「可视播报」：板子把听到的话、回答、状态、来源与时间直接画在屏上，
+      不依赖任何音频硬件——没声音也能看见回答。电脑不在、或默认层开关没开时，这一层照样工作。
+      外接 I2S 功放（MAX98357A）后可把落点切到 board_speaker，接口一样；本轮未实现，不假装已实现。
+      「已播报」为空 = 「已合成、还没确认播完」，这是如实记录，不是失败。
+      没有麦克风权限、识别失败、服务超时都会在下方给出可理解的说明；文字入口（第4周）始终可用。
+    </div>
+  </section>
+  <section>
+    <h3>远程采集指令（第2周）</h3>
+    <div class="prov">
+      <div class="cmdrow">
+        <label>目标设备 MAC</label>
+        <input type="text" id="cmd_mac" spellcheck="false" placeholder="AA:BB:CC:DD:EE:FF">
+        <span class="note" id="cmd_mac_hint"></span>
+        <label>备注</label>
+        <input type="text" id="cmd_note_text" style="width:220px" maxlength="200"
+               placeholder="选填，会显示在指令详情里">
+      </div>
+      <!-- 按钮与参数输入框由 commands.js 按 /api/v1/commands/ops 渲染：
+           参数范围只有服务端一份，前端不另抄，改一边忘一边是迟早的事 -->
+      <div class="cmdrow" id="cmd_ops"></div>
+      <div class="cmdrow">
+        <span class="note" id="cmd_stats"></span>
+        <button class="btn" id="cmd_refresh">立即刷新</button>
+      </div>
+      <div class="note" id="cmd_note"></div>
+    </div>
+    <div class="tablewrap" style="margin-top:10px">
+      <table>
+        <thead><tr>
+          <th class="l">request_id</th><th class="l">指令</th><th class="l">状态</th>
+          <th class="l">进度</th><th>耗时</th><th>样本 服务端/设备</th>
+          <th class="l">结果 / 失败原因</th><th class="l">操作</th>
+        </tr></thead>
+        <tbody id="cmd_tbody"></tbody>
+      </table>
+    </div>
+    <div id="cmd_detail"></div>
+    <div class="note">
+      指令采集到的样本不会混进上面的连续流图表：服务端按 request_id 把两条流分开存、
+      分开算缺口。要看某条指令采到了什么，点它的「详情」。
+      超时不靠后台线程判：页面每 2 秒轮询一次，服务端在被读到的那一刻结算。
+    </div>
+  </section>
+
+  <section>
+    <h3>按键事件（第3周）</h3>
+    <div class="prov">
+      <div class="cmdrow">
+        <span class="note" id="btn_stats"></span>
+        <button class="btn" id="btn_refresh">立即刷新</button>
+      </div>
+      <div class="note" id="btn_note"></div>
+    </div>
+    <div class="tablewrap" style="margin-top:10px">
+      <table>
+        <thead><tr>
+          <th class="l">服务端收到</th><th class="l">事件</th><th class="l">设备</th>
+          <th class="l">板端按下时刻</th><th class="l">事件状态</th>
+          <th class="l">notify 指令</th><th class="l">操作</th>
+        </tr></thead>
+        <tbody id="btn_tbody"></tbody>
+      </table>
+    </div>
+    <div class="note">
+      佩戴者按下板上按键时，LED 立刻单闪——本地反馈不等网络。事件上报到这里后，
+      点「回应 / 取消」会通过第2周的指令通道下发一条 notify，设备领取后播放
+      对应图案（ack=两下慢闪，cancel=六下快闪）。「notify 指令」一列就是那条指令
+      的实时状态：expired = 设备没来领（离线），timeout = 领了没结果，
+      done = 设备已播放反馈。失败不静默：终态非 done 时给出「重发」。
+    </div>
+  </section>
+
+  <section>
+    <h3>加速度合矢量 |a|（g）</h3>
+    <div class="chartbox">
+      <canvas id="c_acc"></canvas>
+      <div class="tip" id="tip_acc"></div>
+    </div>
+    <div class="note">
+      静止时 |a| 应在 1 g 附近小幅抖动。若整条线贴着 0 不动，那是传感器没在出数，
+      不是"自由落体"——上方报警会直接点出来。设备端读不到数时写 NaN（入库为 null），
+      图上是断点而不是 0，避免"没有数据"被伪装成"数值就是 0"。
+    </div>
+  </section>
+
+  <section>
+    <h3>摄像头抓拍（BOOT 键触发）</h3>
+    <div class="cambox">
+      <div class="cam-main">
+        <img id="cam_latest" alt="最新一张照片" style="display:none">
+        <div class="cam-empty" id="cam_empty">
+          还没有照片。按下板上 BOOT 键（或在上方指令面板下发 capture），板子会抓一帧传上来。
+        </div>
+      </div>
+      <div>
+        <div id="cam_meta" class="note"></div>
+        <div class="cam-thumbs" id="cam_thumbs"></div>
+      </div>
+    </div>
+    <div class="note">
+      只有按下 BOOT 键（或 Web 下发一条 capture 指令）才会抓一帧上传——没有照片不是故障，
+      是还没触发。画面以原始 JPEG 字节上传（不 base64，不 multipart），
+      字节落盘、库里只记元信息；上传重试撞上同一张会按「设备 + 启动 + 第几张」
+      幂等去重，不会在相册里多出一张。
+    </div>
+  </section>
+  <div class="note">
+    横轴为时间：以「服务端接收该批数据的时刻」为锚点，批内按设备单调时钟排布。
+    不采信设备的绝对时间，因此设备时钟即使错得很远也不会把曲线画歪。
+    红色竖带 = 该区间内确定有样本丢失或设备重启。
+  </div>
+
+  <section>
+    <h3>样本明细</h3>
+    <div class="tablewrap">
+      <table>
+        <thead><tr>
+          <th class="l">seq</th><th class="l">boot</th>
+          <th>设备时间</th><th>服务端接收</th>
+          <th>ax</th><th>ay</th><th>az</th><th>|a|</th>
+          <th class="l">时间戳可信度</th><th class="l">来源 IP</th>
+        </tr></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<script>
+// 与 firmware/include/config.h 保持一致
+const UPLOAD_INTERVAL_MS = 2000;
+// 与 server/db.py 保持一致
+const NTP_FRESH_S = 300, NTP_STALE_S = 3600;
+
+const ONLINE_MS  = UPLOAD_INTERVAL_MS * 3;   // 6s  正常上传节奏允许的范围
+const OFFLINE_MS = UPLOAD_INTERVAL_MS * 7;   // 14s 连续 7 次没上传即判失联
+
+const COL = { ok:'#2ea043', warn:'#d29922', crit:'#da3633', info:'#388bfd',
+              fg:'#e6edf3', dim:'#8b949e', grid:'#2a3038' };
+
+const $ = id => document.getElementById(id);
+
+// 用 file:// 直接双击打开时，相对路径会被解析成 file:///api/v1/...，永远拿不到数据。
+// 所以那种情况下必须换成服务端的绝对地址。服务端本身已经在跑——数据存在它的
+// SQLite 里，光有 HTML 文件无论如何都变不出数据来。
+//   优先 ?api=http://host:8000（顺便记住）→ 上次记住的 → 本机默认
+const API = (() => {
+  const q = new URLSearchParams(location.search).get('api');
+  if (q) { try { localStorage.setItem('api_base', q); } catch (e) {} }
+  if (location.protocol !== 'file:') {
+    // 部署在 /groups/<账号>/ 子路径下：接口必须相对当前页面，不能落到站点根。
+    return q ? q.replace(/\/+$/, '')
+             : new URL('.', location.href).pathname.replace(/\/+$/, '');
+  }
+  let saved = q || null;
+  if (!saved) { try { saved = localStorage.getItem('api_base'); } catch (e) {} }
+  return (saved || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+})();
+const api = p => API + p;
+
+// 服务端设了 CONTROL_TOKEN 才用得上。网页里不可能预置密钥——HTML 本身是要发出去的，
+// 所以首次 401 时现问一次再记住。
+let ctlToken = null;
+try { ctlToken = localStorage.getItem('ctl_token'); } catch (e) {}
+const ctlHeaders = () =>
+  Object.assign({ 'Content-Type': 'application/json' },
+                ctlToken ? { 'X-Control-Token': ctlToken } : {});
+
+// 与服务端 db.trust_level 同规则。设备端时间只有在 NTP 同步过且足够新鲜时才可参考。
+function trustOf(synced, age) {
+  if (!synced || age === null || age === undefined) return 'unsynced';
+  if (age <= NTP_FRESH_S) return 'ntp_fresh';
+  if (age <= NTP_STALE_S) return 'ntp_stale';
+  return 'ntp_expired';
+}
+const TRUST_TEXT = {
+  ntp_fresh:   'NTP 新鲜',
+  ntp_stale:   'NTP 陈旧',
+  ntp_expired: 'NTP 已过期',
+  unsynced:    '未同步',
+};
+
+const fmtTime = ms => ms === null || ms === undefined ? '—'
+  : new Date(ms).toLocaleTimeString('zh-CN', { hour12:false }) + '.'
+    + String(ms % 1000).padStart(3, '0');
+const fmtAge = ms => ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s';
+
+// 把控制历史配对成"停止 → 恢复"的区间（服务端时间）。
+// 这是 control_log 存在的唯一理由：一段空白到底是用户按了停止，还是设备坏了，
+// 光看图分不出来，只能靠这里给出的时间区间去对。
+function stopIntervals(history, now) {
+  const out = [];
+  let open = null;
+  for (const h of history || []) {
+    if (!h.collect && open === null) open = h.t_server_ms;
+    else if (h.collect && open !== null) { out.push([open, h.t_server_ms]); open = null; }
+  }
+  if (open !== null) out.push([open, now]);   // 仍未恢复
+  return out;
+}
+
+// 把逐条样本整理成可绘制序列。
+// x = 批次的服务端接收时刻 + 批内设备时钟偏移（偏移 <= 0），
+// 于是每条样本都锚在权威时间上，设备绝对时钟不参与。
+function buildSeries(rows, stops) {
+  const byBatch = new Map();
+  for (const r of rows) {
+    const key = r.boot_id + '@' + r.t_server_recv_ms;
+    let b = byBatch.get(key);
+    if (!b) { b = { recv:r.t_server_recv_ms, boot:r.boot_id, maxDev:-Infinity, rows:[] };
+              byBatch.set(key, b); }
+    b.rows.push(r);
+    if (r.t_device_ms > b.maxDev) b.maxDev = r.t_device_ms;
+  }
+
+  const pts = [];
+  for (const b of byBatch.values()) {
+    for (const r of b.rows) {
+      const mag = (r.ax === null || r.ay === null || r.az === null)
+        ? null : Math.hypot(r.ax, r.ay, r.az);
+      pts.push({
+        x: b.recv + (r.t_device_ms - b.maxDev),
+        mag, raw: r,
+        trust: trustOf(r.ntp_synced, r.ntp_sync_age_s),
+      });
+    }
+  }
+  pts.sort((a, z) => a.x - z.x);
+
+  // 切段：只有"确定不连续"才断开，不靠时间间隔阈值乱猜。
+  //   1) boot_id 变化   -> 设备重启
+  //   2) 同 boot 内 seq 跳号 -> 板上确有丢样
+  //   3) 接收时刻间隔过大 -> 连续多次上传失败
+  const segs = [], bands = [];
+  let cur = null, prev = null;
+  for (const p of pts) {
+    let reason = null, kind = 'lost';
+    if (prev) {
+      const r = p.raw, q = prev.raw;
+      if (r.boot_id !== q.boot_id)        reason = '设备重启 ' + q.boot_id + ' → ' + r.boot_id;
+      else if (r.seq > q.seq + 1)         reason = '丢样 ' + (r.seq - q.seq - 1) + ' 个（seq '
+                                                   + q.seq + ' → ' + r.seq + '）';
+      else if (p.x - prev.x > UPLOAD_INTERVAL_MS * 3) {
+        // 落在控制历史记录的停止区间里 = 用户主动停的，不算故障，按中性色画。
+        // 不这么分的话，"我按了停止"和"设备挂了"在图上长得一模一样。
+        if ((stops || []).some(v => prev.x < v[1] && p.x > v[0])) {
+          reason = '已停止采集 ' + fmtAge(p.x - prev.x); kind = 'stopped';
+        } else {
+          reason = '上传中断 ' + fmtAge(p.x - prev.x);
+        }
+      }
+    }
+    if (reason || !cur) {
+      if (reason) bands.push({ x0: prev.x, x1: p.x, reason, kind });
+      cur = { pts: [] };
+      segs.push(cur);
+    }
+    cur.pts.push(p);
+    prev = p;
+  }
+  return { pts, segs, bands };
+}
+
+function drawChart(canvas, tip, series, opts) {
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 800;
+  const cssH = 170;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  canvas.style.height = cssH + 'px';
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, cssW, cssH);
+
+  let L = 46; const R = 10, T = 10, B = 20;
+  let pw = cssW - L - R; const ph = cssH - T - B;
+
+  const all = series.pts.filter(p => p[opts.field] !== null && p[opts.field] !== undefined);
+  if (!all.length || !series.pts.length) {
+    g.fillStyle = COL.dim; g.font = '13px ui-monospace,monospace'; g.textAlign = 'center';
+    g.fillText(series.pts.length ? '该指标无有效数据' : '无数据', cssW / 2, cssH / 2);
+    canvas.onmousemove = null;   // 别留着上一次渲染的旧闭包，否则提示框会对错点
+    canvas.onmouseleave = null;
+    return;
+  }
+
+  const xs = series.pts.map(p => p.x);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs);
+  // 把"到现在为止都没有数据"的那段时间也画进来，失联不能被裁掉
+  x1 = Math.max(x1, Math.min(series.now, x1 + UPLOAD_INTERVAL_MS * 60));
+  if (x1 <= x0) x1 = x0 + 1000;
+
+  const vs = all.map(p => p[opts.field]);
+  // 把参考值并进量程，保证 1g 那条线一定在视野里；
+  // 但不用它当地板——否则真实波动被压成一条平线，等于没画。
+  if (opts.include) vs.push(...opts.include);
+  let lo = Math.min(...vs), hi = Math.max(...vs);
+  const pad = (hi - lo) * 0.15 || 0.05;
+  lo -= pad; hi += pad;
+
+  // 量程窄的时候固定小数位会把 5 条刻度印成同一个数（1.000 / 1.000 / 1.000），
+  // 纵轴等于没有信息——设备静止时 |a| 的跨度就只有千分之几，这一定会发生。
+  // 按实际刻度间隔决定精度，保证相邻刻度可区分；位数不够时把左侧留白加宽。
+  const gstep = (hi - lo) / 4;
+  const dec = Math.min(6, Math.max(opts.decimals,
+    gstep > 0 ? Math.ceil(-Math.log10(gstep)) : opts.decimals));
+  if (dec > 3) { L = 46 + (dec - 3) * 7; pw = cssW - L - R; }
+
+  const X = t => L + (t - x0) / (x1 - x0) * pw;
+  const Y = v => T + (hi - v) / (hi - lo) * ph;
+
+  // 网格与刻度
+  g.font = '10px ui-monospace,monospace';
+  g.textAlign = 'right'; g.textBaseline = 'middle';
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * i / 4, y = Y(v);
+    g.strokeStyle = COL.grid; g.beginPath();
+    g.moveTo(L, y); g.lineTo(L + pw, y); g.stroke();
+    g.fillStyle = COL.dim;
+    g.fillText(v.toFixed(dec), L - 6, y);
+  }
+  g.textAlign = 'center'; g.textBaseline = 'top';
+  for (let i = 0; i <= 5; i++) {
+    const t = x0 + (x1 - x0) * i / 5;
+    g.fillStyle = COL.dim;
+    g.fillText(fmtTime(t).slice(0, 8), X(t), T + ph + 5);
+  }
+
+  // 参考线（|a| 的 1 g 是有物理意义的）
+  if (opts.refLine !== undefined && opts.refLine >= lo && opts.refLine <= hi) {
+    g.save(); g.setLineDash([4, 4]); g.strokeStyle = COL.info; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(L, Y(opts.refLine)); g.lineTo(L + pw, Y(opts.refLine)); g.stroke();
+    g.restore();
+  }
+
+  // 丢样/重启/停止竖带 —— 让"这段没有数据"在图上占面积，而不是一条线悄悄连过去。
+  // 红色限于真故障；主动停止用中性灰，否则用户自己按的停止会被当成设备坏了。
+  for (const b of series.bands) {
+    const held = b.kind === 'stopped';
+    const bx0 = Math.max(X(b.x0), L), bx1 = Math.max(X(b.x1), L);
+    const w = Math.max(bx1 - bx0, 2);
+    g.fillStyle = held ? 'rgba(139,148,158,.16)' : 'rgba(218,54,51,.22)';
+    g.fillRect(bx0, T, w, ph);
+    g.strokeStyle = held ? 'rgba(139,148,158,.85)' : 'rgba(218,54,51,.9)';
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(bx0 + w / 2, T); g.lineTo(bx0 + w / 2, T + ph); g.stroke();
+  }
+
+  // 数据之后到现在的空白：设备失联时这段必须可见。
+  // 但"已经停采"和"突然没了"必须区分开，否则停止采集会伪装成失联报警。
+  const lastX = Math.max(...xs);
+  if (series.stopped) {
+    const bx = Math.max(X(lastX), L);
+    g.fillStyle = 'rgba(139,148,158,.16)';
+    g.fillRect(bx, T, L + pw - bx, ph);
+    g.fillStyle = 'rgba(200,205,212,.9)'; g.textAlign = 'left'; g.textBaseline = 'top';
+    g.fillText('已停止采集', bx + 6, T + 6);
+  } else if (series.now - lastX > ONLINE_MS) {
+    const bx = Math.max(X(lastX), L);
+    g.fillStyle = 'rgba(218,54,51,.12)';
+    g.fillRect(bx, T, L + pw - bx, ph);
+    g.fillStyle = 'rgba(255,157,151,.9)'; g.textAlign = 'left'; g.textBaseline = 'top';
+    g.fillText('此后无数据（' + fmtAge(series.now - lastX) + '）', bx + 6, T + 6);
+  }
+
+  // 折线：段内连线，段间绝不连
+  g.lineWidth = 1.4; g.strokeStyle = opts.color;
+  g.lineJoin = 'round'; g.lineCap = 'round';
+  for (const s of series.segs) {
+    let pen = false;
+    g.beginPath();
+    for (const p of s.pts) {
+      const v = p[opts.field];
+      if (v === null || v === undefined) { pen = false; continue; }  // null 断开，不当 0
+      const px = X(p.x), py = Y(v);
+      if (pen) g.lineTo(px, py); else { g.moveTo(px, py); pen = true; }
+    }
+    g.stroke();
+  }
+
+  canvas._geom = { X, Y, x0, x1, series, opts, L, pw, T, ph, cssW, cssH };
+
+  canvas.onmousemove = ev => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    let best = null, bd = Infinity;
+    for (const p of series.pts) {
+      const d = Math.abs(X(p.x) - mx);
+      if (d < bd) { bd = d; best = p; }
+    }
+    if (!best || bd > 12) { tip.style.display = 'none'; return; }
+    tip.innerHTML = opts.tip(best);
+    tip.style.display = 'block';
+    tip.style.left = Math.min(X(best.x) + 12, cssW - 230) + 'px';
+    tip.style.top = (Y(best[opts.field] ?? lo) - 10) + 'px';
+  };
+  canvas.onmouseleave = () => { tip.style.display = 'none'; };
+}
+
+const el = (tag, cls, txt) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (txt !== undefined) e.textContent = txt;
+  return e;
+};
+
+function setAlarm(level, title, sub) {
+  const a = $('alarm');
+  a.className = 'a-' + level;
+  a.innerHTML = '';
+  a.appendChild(el('span', null, title));
+  if (sub) a.appendChild(el('span', 'sub', sub));
+}
+
+// 最近一次取到的采集开关状态。null = 还没取到。
+let ctl = null;
+
+function renderCards(st, rows, series) {
+  const cards = $('cards');
+  cards.innerHTML = '';
+  const last = st.last_batch;
+  const stopped = !!ctl && !ctl.collect;
+  const missing = series.bands.filter(b => b.reason.startsWith('丢样')).length;
+  const missingN = rows.length ? (() => {
+    let n = 0, prev = null;
+    for (const r of rows) {
+      if (prev && prev.boot_id === r.boot_id && r.seq > prev.seq + 1) n += r.seq - prev.seq - 1;
+      prev = r;
+    }
+    return n;
+  })() : 0;
+
+  // 停止采集后设备本就该安静。旧数据停在那里不是"失联"，
+  // 但也不能就此说"一切正常"——状态卡要如实说"已停止"。
+  const devState = !last ? '无数据'
+    : stopped ? (last.age_ms > ONLINE_MS ? '已停止采集' : '收尾中')
+    : last.age_ms > OFFLINE_MS ? '失联'
+    : last.age_ms > ONLINE_MS ? '延迟' : '在线';
+
+  const defs = [
+    { k:'设备状态', v: devState,
+      cls: !last ? 'bad' : stopped ? ''
+                  : last.age_ms > OFFLINE_MS ? 'bad'
+                  : last.age_ms > ONLINE_MS ? 'warn' : '' },
+    // 停止采集时设备本来就该安静，这个数字照报但不着色。
+    // 标红会和上方"已停止采集"的蓝色提示自相矛盾——同一屏两个相反结论。
+    { k:'最近一批距今', v: last ? fmtAge(last.age_ms) : '—',
+      cls: stopped ? '' : last && last.age_ms > OFFLINE_MS ? 'bad'
+                       : last && last.age_ms > ONLINE_MS ? 'warn' : '' },
+    { k:'窗口内样本', v: rows.length },
+    { k:'窗口内缺口', v: missing + ' 处', u: missingN ? '共丢 ' + missingN + ' 个' : '',
+      cls: missingN ? 'warn' : '' },
+    { k:'板上累计丢弃', v: st.total_dropped, cls: st.total_dropped ? 'warn' : '' },
+    { k:'累计样本', v: st.total_readings },
+    { k:'重启次数', v: st.total_boots, cls: st.total_boots > 1 ? 'warn' : '' },
+    { k:'设备时钟偏差', v: last && last.device_clock_skew_ms !== null
+                              ? (last.device_clock_skew_ms / 1000).toFixed(2) : '—', u:'s' },
+  ];
+  for (const d of defs) {
+    const c = el('div', 'card ' + (d.cls || ''));
+    c.appendChild(el('div', 'k', d.k));
+    const v = el('div', 'v');
+    v.appendChild(document.createTextNode(d.v));
+    if (d.u) v.appendChild(el('span', 'u', d.u));
+    c.appendChild(v);
+    cards.appendChild(c);
+  }
+}
+
+function renderProv(st, rows) {
+  const p = $('prov');
+  p.innerHTML = '';
+  const last = st.last_batch;
+  if (!last) { p.appendChild(el('div', 'note', '尚无任何批次入库。')); return; }
+  const kv = el('div', 'kv');
+  const add = (k, v, cls) => {
+    kv.appendChild(el('div', 'k', k));
+    const d = el('div', 'v');
+    if (cls) { const s = el('span', 'badge ' + cls, v); d.appendChild(s); }
+    else d.textContent = v;
+    kv.appendChild(d);
+  };
+  add('device_mac', last.device_mac);
+  add('来源 IP', last.source_ip || '—');
+  add('boot_id', last.boot_id + '（每次重启变化）');
+  add('固件版本', last.fw_version || '—');
+  add('批内样本数', String(last.n_readings));
+  add('本批上报的板上丢弃', String(last.dropped_since_last));
+  add('服务端接收时刻', fmtTime(last.t_server_recv_ms) + '（权威时间）');
+  add('设备时间（NTP 换算）', last.t_device_ntp_ms ? fmtTime(last.t_device_ntp_ms) : '未提供');
+  add('设备时钟偏差', last.device_clock_skew_ms === null ? '—'
+      : (last.device_clock_skew_ms / 1000).toFixed(3) + ' s（设备 - 服务端）');
+  add('时间戳可信度', TRUST_TEXT[last.t_trust] + '（NTP 同步年龄 '
+      + (last.ntp_sync_age_s === null ? '—' : last.ntp_sync_age_s + ' s') + '）',
+      'b-' + last.t_trust);
+  p.appendChild(kv);
+}
+
+// ---- 第5周：照片面板 ----
+// 选中的那张用 camSelId 记住：用户点开一张旧照片后，下一次轮询不该跳回最新一张。
+// 列表本身每次都用服务端返回的结果重画，前端不缓存、不自己排序——
+// "哪张最新"由 t_server_recv_ms 决定，两处各排一次迟早对不上。
+let camSelId = null;
+
+function renderImages(data) {
+  const imgs = data.images || [];
+  const st = data.stats || {};
+  const meta = $('cam_meta');
+  if (!imgs.length) {
+    meta.textContent = st.total
+      ? '服务端共收到过 ' + st.total + ' 张，但当前窗口取不到。'
+      : '服务端还没有收到过照片。';
+  } else {
+    const last = imgs[0];
+    meta.textContent = '共 ' + st.total + ' 张　最新一张 ' + fmtAge(last.age_ms) + '前'
+      + '　' + last.n_bytes + ' 字节'
+      + (last.request_id ? '　指令 ' + last.request_id : '　BOOT 键触发');
+  }
+  const sel = imgs.find(i => i.id === camSelId) || imgs[0] || null;
+  camSelId = sel ? sel.id : null;
+  const main = $('cam_latest');
+  if (sel) {
+    main.style.display = 'block';
+    $('cam_empty').style.display = 'none';
+    const src = api(sel.url);
+    if (main.getAttribute('src') !== src) main.src = src;
+    main.alt = '照片 #' + sel.id + '（' + fmtTime(sel.t_server_recv_ms) + '）';
+  } else {
+    main.style.display = 'none';
+    main.removeAttribute('src');
+    $('cam_empty').style.display = 'block';
+  }
+  const box = $('cam_thumbs');
+  box.innerHTML = '';
+  for (const im of imgs) {
+    const b = el('button', im.id === camSelId ? 'sel' : '');
+    b.type = 'button';
+    b.title = '#' + im.id + '　' + fmtTime(im.t_server_recv_ms)
+      + '　' + (im.request_id || 'BOOT 键触发');
+    b.onclick = () => { camSelId = im.id; renderImages(data); };
+    const t = el('img');
+    t.src = api(im.url);
+    t.alt = '照片 #' + im.id;
+    t.loading = 'lazy';
+    b.appendChild(t);
+    b.appendChild(el('div', 'meta', '#' + im.id + '　' + fmtAge(im.age_ms) + '前'));
+    box.appendChild(b);
+  }
+}
+
+function renderTable(rows) {
+  const tb = $('tbody');
+  tb.innerHTML = '';
+  const view = rows.slice(-400).reverse();
+  let prev = null;
+  for (const r of view) {
+    const tr = el('tr', prev && prev.t_server_recv_ms !== r.t_server_recv_ms ? 'peer' : '');
+    const mag = (r.ax === null || r.ay === null || r.az === null)
+      ? null : Math.hypot(r.ax, r.ay, r.az);
+    const trust = trustOf(r.ntp_synced, r.ntp_sync_age_s);
+    const cells = [
+      [String(r.seq), 'l'], [r.boot_id, 'l'],
+      [fmtTime(r.t_device_ms), ''], [fmtTime(r.t_server_recv_ms), ''],
+      [r.ax === null ? '—' : r.ax.toFixed(3), ''],
+      [r.ay === null ? '—' : r.ay.toFixed(3), ''],
+      [r.az === null ? '—' : r.az.toFixed(3), ''],
+      [mag === null ? '—' : mag.toFixed(3), ''],
+    ];
+    for (const [txt, cls] of cells) tr.appendChild(el('td', cls, txt));
+    const tdT = el('td', 'l');
+    tdT.appendChild(el('span', 'badge b-' + trust, TRUST_TEXT[trust]));
+    tr.appendChild(tdT);
+    tr.appendChild(el('td', 'l', r.source_ip || '—'));
+    tb.appendChild(tr);
+    prev = r;
+  }
+  if (!view.length) {
+    const tr = el('tr');
+    const td = el('td', 'l', '无数据');
+    td.colSpan = 10;
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  }
+}
+
+// 按钮状态由当前开关决定，不是自己记一个。两处状态必然会漂移——
+// 比如另一个标签页按了停止，这里还显示"停止"可点，点下去反而把采集开回来。
+function renderControl() {
+  const known = !!ctl;
+  $('ctl_state').textContent = !known ? '采集状态未知'
+    : (ctl.collect ? '采集：开' : '采集：已停止')
+      + (ctl.changed_ago_ms === null ? '' : '（' + fmtAge(ctl.changed_ago_ms) + '前）')
+      + (ctl.note ? '　' + ctl.note : '');
+  $('btn_start').disabled = !known || ctl.collect || ctlBusy;
+  $('btn_stop').disabled  = !known || !ctl.collect || ctlBusy;
+}
+
+async function onControl(collect) {
+  if (ctlBusy) return;
+  ctlBusy = true;
+  renderControl();
+  try {
+    let r = await fetch(api('/api/v1/control'), {
+      method:'POST', headers: ctlHeaders(),
+      body: JSON.stringify({ collect, note: collect ? '界面手动开始' : '界面手动停止' }),
+    });
+    if (r.status === 401) {
+      const t = window.prompt('服务端设置了 CONTROL_TOKEN，改变采集开关需要它：');
+      if (t) { ctlToken = t; try { localStorage.setItem('ctl_token', t); } catch (e) {} }
+      if (!t) throw new Error('未提供 CONTROL_TOKEN');
+      r = await fetch(api('/api/v1/control'), {
+        method:'POST', headers: ctlHeaders(),
+        body: JSON.stringify({ collect, note: collect ? '界面手动开始' : '界面手动停止' }),
+      });
+    }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+  } catch (e) {
+    setAlarm('crit', (collect ? '开启' : '停止') + '采集失败',
+             String(e.message || e) + '　开关状态未改变。');
+  } finally {
+    ctlBusy = false;
+    tick();
+  }
+}
+
+let inflight = false, ctlBusy = false;
+async function tick() {
+  if (inflight) return;
+  inflight = true;
+  try {
+    const limit = $('limit').value;
+    const [sr, rr, cr] = await Promise.all([
+      fetch(api('/api/v1/status'), { cache:'no-store' }),
+      fetch(api('/api/v1/readings?limit=' + limit), { cache:'no-store' }),
+      fetch(api('/api/v1/control'), { cache:'no-store' }),
+    ]);
+    if (!sr.ok || !rr.ok || !cr.ok) throw new Error('HTTP ' + sr.status + '/' + rr.status + '/' + cr.status);
+    const st = await sr.json(), rd = await rr.json(), cd = await cr.json();
+    ctl = cd;
+    renderControl();
+    const rows = rd.readings || [];
+    const series = buildSeries(rows, stopIntervals(cd.history, st.server_time_ms));
+    series.now = st.server_time_ms;
+    series.stopped = !cd.collect;
+
+    renderCards(st, rows, series);
+    renderProv(st, rows);
+    renderTable(rows);
+
+    const tipFor = (field, label, unit, dec) => p => {
+      const v = p[field];
+      const head = v === null || v === undefined
+        ? label + '=无有效数据（通道无输出）'
+        : label + '=' + v.toFixed(dec) + ' ' + unit;
+      return 'seq ' + p.raw.seq + '  ' + head + '\n'
+           + fmtTime(p.x) + '\n' + TRUST_TEXT[p.trust] + '  ' + p.raw.boot_id
+           + '  ' + (p.raw.source_ip || '—');
+    };
+    drawChart($('c_acc'), $('tip_acc'), series, {
+      field:'mag', color:COL.ok, decimals:3, refLine:1.0, include:[1.0],
+      tip: tipFor('mag', '|a|', 'g', 3),
+    });
+    // 照片链路单独拉、单独渲染：它取不到不该把加速度这条主链路一起打黑。
+    try {
+      const ir = await fetch(api('/api/v1/images?limit=24'), { cache:'no-store' });
+      if (ir.ok) renderImages(await ir.json());
+      else $('cam_meta').textContent = '照片接口 HTTP ' + ir.status;
+    } catch (e) {
+      $('cam_meta').textContent = '照片接口取数失败：' + (e && e.message ? e.message : e);
+    }
+
+    // 报警优先级从"根本收不到"到"收到了但有瑕疵"。
+    // 时间戳可信度必须在这条链里，不能另起一行附注——否则会出现
+    // 主行说"时间戳可信"、附注说"存在非新鲜时间戳"这种自相矛盾的提示。
+    const last = st.last_batch;
+    const missingN = series.bands.reduce((n, b) => {
+      const m = /^丢样 (\d+)/.exec(b.reason);
+      return n + (m ? parseInt(m[1], 10) : 0);
+    }, 0);
+    const recentDrop = last ? last.dropped_since_last : 0;
+
+    const counts = rd.trust.counts || {};
+    const nonFresh = Object.entries(counts).filter(([t]) => t !== 'ntp_fresh');
+    const nonFreshN = nonFresh.reduce((n, [, c]) => n + c, 0);
+
+    // 加速度计"恒零"检测：QMA6100P 上电默认 suspend，此时数据寄存器稳定返回
+    // 0x0000——I2C 通、读也不报错，三轴全 0 会被画成一条贴着 0 的平线，
+    // 看上去像"这个指标没反应"。真实的加速度计静止时至少有一轴接近 ±1g，
+    // 且必然带噪声，全窗口严格等于 0 只能是传感器没在出数（null=false 排除读失败）。
+    const magPts = series.pts.filter(p => p.mag !== null && p.mag !== undefined);
+    const magZeroN = magPts.filter(p => p.mag === 0).length;
+    const accelDead = magPts.length >= 20 && magZeroN === magPts.length;
+
+    const stopped = !cd.collect;
+    // 停止后设备应该很快安静下来。若停止指令下发很久之后还在收到新批次，
+    // 说明板子没轮询到指令（或固件没更新）——这不能一路滑进"已停止采集"那个
+    // 中性提示里，否则一次真实的失灵会被描述成用户自己的操作。
+    const ignoring = stopped && cd.t_server_ms !== null
+      && last && last.t_server_recv_ms > cd.t_server_ms + OFFLINE_MS;
+
+    if (!last) {
+      setAlarm('crit', '无数据', rows.length
+        ? '查询窗口内没有任何样本。'
+        : '服务端从未收到任何批次。检查设备供电、WiFi 与服务端地址。');
+    } else if (ignoring) {
+      setAlarm('warn', '已下发停止，但仍在收到数据',
+        '停止指令 ' + fmtTime(cd.t_server_ms) + ' 下发，之后仍收到 '
+        + fmtTime(last.t_server_recv_ms) + ' 的批次。设备未执行该指令。');
+    } else if (stopped && last.age_ms > ONLINE_MS) {
+      // 中性色而非红色：这段空白是用户自己按出来的。但"停止期间的数据确实不存在"
+      // 必须说清楚，不能让中性色被读成"什么都没发生"。
+      setAlarm('info', '已停止采集 · ' + (cd.changed_ago_ms === null ? '' : fmtAge(cd.changed_ago_ms) + '前停止'),
+        '最后一次上传 ' + fmtTime(last.t_server_recv_ms) + '（' + last.device_mac + '）。'
+        + '此处的空白是主动停止而非设备故障，但停止期间的数据确实没有采集。');
+    } else if (stopped) {
+      setAlarm('info', '正在停止采集', '设备收尾中：把缓冲区里已采到的样本上传完再停。');
+    } else if (last.age_ms > OFFLINE_MS) {
+      setAlarm('crit', '设备失联 · 已有 ' + fmtAge(last.age_ms) + ' 无数据',
+        '最后一次上传 ' + fmtTime(last.t_server_recv_ms) + '（' + last.device_mac + '）。'
+        + '界面停止更新即代表设备或网络断了，不是"没有事件发生"。');
+    } else if (last.age_ms > ONLINE_MS) {
+      setAlarm('warn', '数据延迟 · 最近一批 ' + fmtAge(last.age_ms) + ' 前',
+        '超过正常上传间隔（' + (UPLOAD_INTERVAL_MS / 1000) + ' 秒）3 倍。');
+    } else if (missingN > 0) {
+      setAlarm('warn', '检测到丢样 · 窗口内共丢失 ' + missingN + ' 个样本',
+        '按 seq 跳号判定，缺口已在图上标成红带。');
+    } else if (recentDrop > 0) {
+      setAlarm('warn', '板上丢弃 ' + recentDrop + ' 个样本',
+        '上传持续失败导致环形缓冲溢出，设备已如实记账。');
+    } else if (accelDead) {
+      setAlarm('warn', '加速度计无输出 · 窗口内 ' + magZeroN + ' 个样本三轴全为 0',
+        '这不是"静止"，而是传感器没在出数：QMA6100P 上电默认处于 suspend，'
+        + '若固件没写唤醒寄存器，数据寄存器会稳定返回 0x0000。'
+        + '设备端已按此修复（写 PWR_MGMT_1 bit7 唤醒）；'
+        + '若仍为全 0，请看串口是否打印"[sensors] 警告：加速度计连续 N 次读到全零"。');
+    } else if (nonFreshN > 0) {
+      const unsyncedN = counts['unsynced'] || 0;
+      setAlarm('warn', '时间戳可信度不足 · ' + nonFreshN + ' / ' + rows.length + ' 个样本不可参考',
+        nonFresh.map(([t, c]) => TRUST_TEXT[t] + ' ' + c).join('，')
+        + (unsyncedN > 0
+            ? '　设备刚上电、NTP 还没同步时必然如此，属过渡态：'
+              + '同步成功后新样本会逐批把窗口里的旧样本顶出去，'
+              + '通常几十秒内自动转为「链路正常」。'
+            : '　服务端接收时间仍然权威，数据本身没有丢失。'));
+    } else if (st.total_dropped > 0) {
+      setAlarm('warn', '历史累计丢弃 ' + st.total_dropped + ' 个样本', '当前窗口内无新增丢失。');
+    } else {
+      setAlarm('ok', '链路正常', '数据持续到达，无丢弃、无缺口、时间戳可信。');
+    }
+
+    $('refreshed').textContent = '最近刷新 ' + new Date().toLocaleTimeString('zh-CN', { hour12:false })
+      + '　服务端时间 ' + fmtTime(st.server_time_ms);
+  } catch (e) {
+    // 服务端不可达必须看得见，且要给出能照做的修复指引，而不是只甩一句网络错误。
+    const viaFile = location.protocol === 'file:';
+    const hint = viaFile
+      ? '服务端没在跑。请双击仓库根目录的「插上板子自动采集.bat」（或 start_server.bat），窗口开着别关，再刷新本页。'
+      : '服务端没在跑或刚重启。请在服务器上运行 start_server.bat / auto_serve.py，稍候刷新。';
+    setAlarm('crit', '无法连接服务端 · ' + (API || '同源'), hint + '　（' + String(e.message || e) + '）');
+  } finally {
+    inflight = false;
+  }
+}
+
+$('limit').addEventListener('change', tick);
+$('btn_start').addEventListener('click', () => onControl(true));
+$('btn_stop').addEventListener('click', () => onControl(false));
+window.addEventListener('resize', tick);
+tick();
+setInterval(tick, UPLOAD_INTERVAL_MS);
+
+// 页面用 file:// 打开时要连的是哪台服务端，只有打开的人知道。
+// 把当前实际用的地址摆出来，省得"没数据"的时候要靠猜。
+if (API) document.title = 'ESP32-S3-EYE 遥测 · ' + API;
+
+// 交给 commands.js 复用。ctlToken 用 getter 暴露：它是一个会被 401 流程改写的
+// 局部变量，直接赋值副本的话，两个面板会各自持有一份令牌，很快就对不上。
+window.DASH = {
+  $, api, el, setAlarm, fmtTime, fmtAge, COL, trustOf, TRUST_TEXT, ctlHeaders,
+  get ctlToken() { return ctlToken; },
+  setCtlToken(t) {
+    ctlToken = t;
+    try { localStorage.setItem('ctl_token', t); } catch (e) {}
+  },
+};
+</script>
+<script src="commands.js"></script>
+<script src="button.js"></script>
+<script src="assistant.js"></script>
+<script src="voice.js"></script>
+</body>
+</html>

@@ -13,6 +13,9 @@ firmware/src/secrets.h
 *.db-wal
 *.db-shm
 server/data/
+# 例外：仓库里放一份小样本，便于另一台机器 clone 后直接看到真实数据。
+# 只放这一个文件；它不是运行时库，不会被程序写入。
+!data/sample/telemetry-sample.db
 
 # ---- Python ----
 __pycache__/

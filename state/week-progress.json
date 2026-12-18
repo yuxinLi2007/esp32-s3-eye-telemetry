@@ -5,8 +5,8 @@
     "week": 15,
     "redo": false,
     "branch": "week-15",
-    "pr": null
+    "pr": 17
   },
   "note": "第12周补齐与第13周实现已合并（PR #15）。第14周（断网/恢复的在线·待发送·已接收·失败四态与受控重试）尚未完成，已列入第15周联调记录（server/docs/week15-exception-sequence.md）的剩余问题与补验安排。第15周（处理重复、迟到与过期任务）实现在 week-15 分支：批次/事件去重、乱序/相交守卫、取消/过期不复活、ingest_events 审计、demo_week15.py 联调。",
-  "updatedAt": "2026-12-18T02:30:00.000Z"
+  "updatedAt": "2026-12-18T02:19:42.992Z"
 }

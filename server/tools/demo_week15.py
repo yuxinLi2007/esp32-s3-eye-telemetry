@@ -208,6 +208,7 @@ def main():
               and late3.json()["error"]["code"] == "already_terminal")
 
         # ---- S4 服务不可用：不上演假成功 ----
+        baseline = int(time.time() * 1000)   # 停服前基准：恢复后的接收时刻必须晚于它
         srv.stop()
         check("S4 服务已停止", srv.proc is None)
         body_s4 = ingest_body(seqs=(0, 1, 2))
@@ -224,8 +225,9 @@ def main():
         check("S5 补传入库 201（此前未落库，非去重）",
               rs5.status_code == 201 and rs5.json()["deduped"] is False,
               "batch_id=%s" % rs5.json().get("batch_id"))
-        check("S5 接收时刻是恢复后的新值",
-              rs5.json()["t_server_recv_ms"] > 0)
+        check("S5 接收时刻是恢复后的新值（晚于停服基准）",
+              rs5.json()["t_server_recv_ms"] >= baseline,
+              "recv=%d baseline=%d" % (rs5.json()["t_server_recv_ms"], baseline))
 
         # ---- S6 重复批次去重（应答丢失后的重发）----
         rs6 = c.post("/api/v1/ingest", json=body_s4, headers=ih)

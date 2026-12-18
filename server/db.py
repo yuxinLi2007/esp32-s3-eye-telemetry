@@ -154,11 +154,17 @@ def ensure_dedup_index(conn):
                (device_mac, boot_id, stream_key, seq_first, seq_last)"""
         )
     except sqlite3.OperationalError:
+        # 清理并留痕：删除前的批次数 → 删除后，差值就是要回查的"历史重复被清掉多少"。
+        before = conn.execute("SELECT COUNT(*) AS n FROM batches").fetchone()["n"]
         conn.execute(
             """DELETE FROM batches WHERE id NOT IN (
                    SELECT MIN(id) FROM batches
                    GROUP BY device_mac, boot_id, stream_key, seq_first, seq_last)"""
         )
+        after = conn.execute("SELECT COUNT(*) AS n FROM batches").fetchone()["n"]
+        print("[warn] batches 存在历史重复批次：按最早到达保留清理 %d 行（readings 随"
+              " ON DELETE CASCADE 一并删除），随后建去重索引 uq_batches_stream。"
+              % (before - after))
         conn.execute(
             """CREATE UNIQUE INDEX IF NOT EXISTS uq_batches_stream ON batches
                (device_mac, boot_id, stream_key, seq_first, seq_last)"""

@@ -187,6 +187,41 @@ class TestIngestDedup:
         assert cmd["n_samples"] == 3, "重复投递不得把 n_samples 累加成 6"
 
 
+class TestSourceEventDedup:
+    """来源事件是独立观测：事件级去重（同一观测重放只记一行），
+    但批次被去重时携带的来源事件照常落地，迟到的不同观测照常入库。"""
+
+    def test_duplicate_source_event_recorded_once(self, client, conn):
+        t0 = int(time.time() * 1000)
+        body = batch(seqs=(0, 1), boot_id="B-SRC")
+        body["sources"] = [
+            {"source": "gnss", "state": "ok", "t_obs_ms": t0 - 5000,
+             "raw": {"lat": 31.2, "lon": 121.4}, "replay": False},
+        ]
+        r1 = client.post("/api/v1/ingest", json=body)
+        assert r1.status_code == 201, r1.text
+        assert r1.json()["n_sources"] == 1 and r1.json()["n_sources_inserted"] == 1
+        # 批次重复投递（应答丢失重发）：批次去重，但来源事件走事件级去重
+        r2 = client.post("/api/v1/ingest", json=body)
+        assert r2.status_code == 201 and r2.json()["deduped"] is True
+        assert r2.json()["n_sources_inserted"] == 0, "同一观测重放不重复落库"
+        n = conn.execute("SELECT COUNT(*) AS n FROM source_events").fetchone()["n"]
+        assert n == 1, "来源事件只能有一行（首达者留档）"
+        ev = client.get("/api/v1/ingest/events").json()["events"]
+        assert any(e["kind"] == "source_deduped" for e in ev), \
+            "重放的来源事件要留痕（拦截可见）"
+        # 迟到但不同的观测（no_fix，另一时刻）照常落库 = 补传观测仍可作为历史记录
+        body2 = batch(seqs=(0, 1), boot_id="B-SRC2")
+        body2["sources"] = [
+            {"source": "gnss", "state": "no_fix", "t_obs_ms": t0 - 3000,
+             "replay": False},
+        ]
+        r3 = client.post("/api/v1/ingest", json=body2)
+        assert r3.status_code == 201 and r3.json()["n_sources_inserted"] == 1
+        n2 = conn.execute("SELECT COUNT(*) AS n FROM source_events").fetchone()["n"]
+        assert n2 == 2
+
+
 # ================================================================ 3. 乱序 / 相交
 class TestIngestOutOfOrder:
     """注入乱序：要么拒绝留痕（重复段），要么当历史收下（整体迟到不重叠）。"""

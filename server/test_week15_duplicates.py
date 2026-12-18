@@ -32,6 +32,7 @@ import app as app_module  # noqa: E402
 import commands  # noqa: E402
 import db  # noqa: E402
 import remind  # noqa: E402
+import sources  # noqa: E402
 
 MAC = "94:A9:90:1C:6F:D4"
 BOOT = "W150001"
@@ -367,3 +368,55 @@ class TestReminderDedup:
         clock.advance(61_000)
         g = remind.gate(conn, MAC, "vision_ask", "snapshot:88", now=clock.ms())
         assert g["fire"] is True
+
+
+# ================================================================ 4. 迟到不倒退远端状态
+class TestLateObservationNotRegress:
+    """迟到/乱序的观测不能把"当前状态"倒退回去。
+
+    这一条是本周主题的另一半：前面管的是"重复到达不重复落库"，
+    这里管的是"迟到到达不倒退当前状态"。两者一起才叫"承受迟到响应"。
+    """
+
+    def test_late_old_observation_does_not_regress_state(self, conn, clock):
+        """新观测 success 先到，旧观测 failed 才补传：当前仍是 success。"""
+        now = clock.ms()
+        # 刚刚观测到的有效定位
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="ok", t_obs_ms=now - 1_000, t_recv_ms=now - 1_000)
+        # 断网期间 10 分钟前采到的 no_fix，恢复后才送达
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="no_fix", t_obs_ms=now - 600_000, t_recv_ms=now)
+        st = sources.snapshot(conn, MAC, now=now)["gnss"]
+        assert st["status"] == "success", "迟到的旧观测不得把当前状态倒退成 failed"
+        assert st["age_ms"] == 1_000, "年龄按当前观测算，不应变成 600s"
+        # 但旧观测仍作为历史留档（补传的观测仍可作为历史记录）
+        n = conn.execute(
+            "SELECT COUNT(*) AS n FROM source_events WHERE device_mac=?",
+            (MAC,)).fetchone()["n"]
+        assert n == 2, "迟到观测必须照常入库，只是不冒充当前状态"
+
+    def test_late_new_observation_does_update_state(self, conn, clock):
+        """反向：最新的观测迟到到达时，它**应该**成为当前状态。"""
+        now = clock.ms()
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="no_fix", t_obs_ms=now - 600_000, t_recv_ms=now - 600_000)
+        # 更新的观测（100 秒前）此刻才送达 —— 它是更晚的事实，应接管当前状态
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="ok", t_obs_ms=now - 100_000, t_recv_ms=now)
+        st = sources.snapshot(conn, MAC, now=now)["gnss"]
+        assert st["status"] in ("success", "stale") and st["reason"] is None
+        assert st["last_obs_ms"] == now - 100_000
+
+    def test_same_obs_time_real_beats_replay(self, conn, clock):
+        """同一观测时刻上，真实上报优先于回放数据（回放不能盖掉真实观测）。"""
+        now = clock.ms()
+        t_obs = now - 2_000
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="ok", t_obs_ms=t_obs, t_recv_ms=now - 1_000,
+                       replay=True)
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="no_fix", t_obs_ms=t_obs, t_recv_ms=now,
+                       replay=False)
+        st = sources.snapshot(conn, MAC, now=now)["gnss"]
+        assert st["replay"] is False, "同刻真实观测应优先，不能被回放标记冒充"

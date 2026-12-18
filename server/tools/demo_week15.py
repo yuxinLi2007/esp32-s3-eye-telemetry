@@ -34,6 +34,8 @@ except Exception:
     pass
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SERVER_DIR))   # 直连同一个库做"历史留档"的实证断言
+import db  # noqa: E402
 HOST = "127.0.0.1"
 # 每个场景一台设备：claim 按 MAC 取"最早一条 pending"，场景共用一台设备
 # 会互相串（S2/S3 会领到 S1 的 ping），这也是 command_sim 既有的做法。
@@ -288,6 +290,74 @@ def main():
               fire is not None and fire["fire_count"] == 1,
               "fire_count=%s" % (fire and fire["fire_count"]))
 
+        # ---- S11 迟到观测不倒退远端状态（联合回归：远端状态侧）----
+        # 真实顺序：设备刚上报一次有效定位（3 秒前），随后断网期间那批 10 分钟前
+        # 采到的 no_fix 才补传到达。当前状态必须仍是 success，不得退回 failed，
+        # 但那条旧观测必须留在历史里（补传的观测仍可作为历史记录）。
+        t_now = int(time.time() * 1000)
+        MAC_F = "94:A9:90:1C:6F:D6"
+        backfill_old = {
+            "device_mac": MAC_F, "boot_id": BOOT, "fw_version": FW,
+            "ntp_synced": True, "ntp_sync_age_s": 5,
+            "dropped_since_last": 0,
+            "sources": [
+                {"source": "gnss", "state": "no_fix", "t_obs_ms": t_now - 600_000,
+                 "replay": False},
+            ],
+            "readings": [{"seq": 0, "t_device_ms": 0, "ax": 0.0, "ay": 0.0,
+                          "az": 1.0}],
+        }
+        fresh_ok = {
+            "device_mac": MAC_F, "boot_id": BOOT, "fw_version": FW,
+            "ntp_synced": True, "ntp_sync_age_s": 5,
+            "dropped_since_last": 0,
+            "sources": [
+                {"source": "gnss", "state": "ok", "t_obs_ms": t_now - 3_000,
+                 "raw": {"lat": 31.2304, "lon": 121.4737}, "replay": False},
+            ],
+            "readings": [{"seq": 0, "t_device_ms": 100, "ax": 0.0, "ay": 0.0,
+                          "az": 1.0}],
+        }
+        c.post("/api/v1/ingest", json=fresh_ok, headers=ih)      # 新观测先到
+        c.post("/api/v1/ingest", json=backfill_old, headers=ih)  # 旧观测后到
+        sj = c.get("/api/v1/devices/%s/sources" % MAC_F).json()
+        g = sj["source_states"]["gnss"]
+        check("S11 迟到的旧观测不倒退当前状态", g["status"] == "success",
+              "status=%s" % g["status"])
+        check("S11 年龄按当前观测算（不是补传的 600s）",
+              g["age_ms"] is not None and g["age_ms"] < 60_000,
+              "age_ms=%s" % g["age_ms"])
+        # 历史留档：直接查库确认那条迟到观测确实落地（不靠答复文案自证）
+        _db = db.connect(db_path)
+        n_ev = _db.execute(
+            "SELECT COUNT(*) AS n FROM source_events WHERE device_mac=?",
+            (MAC_F,)).fetchone()["n"]
+        n_old = _db.execute(
+            "SELECT COUNT(*) AS n FROM source_events WHERE device_mac=?"
+            " AND state='no_fix'", (MAC_F,)).fetchone()["n"]
+        _db.close()
+        check("S11 旧观测仍作为历史留档（库里确有 2 条）", n_ev == 2,
+              "事件数=%d" % n_ev)
+        check("S11 迟到的 no_fix 未被丢弃", n_old == 1, "no_fix 条数=%d" % n_old)
+
+        # ---- S12 联合回归：迟到补传 → 模型分析 → 实体反馈（重复表态不重复生效）----
+        # 同一画面重复 analyze 只产生一个 ask（S9），此处接着验证"实体反馈"侧：
+        # 同一个 ask 重复表态必须被终态守卫拒绝，且反馈只记一条有效结论。
+        if ask1 is not None:
+            d1 = c.post("/api/v1/snapshots/%d/ask" % sid,
+                        json={"decision": "ignore"}, headers=ch)
+            d2 = c.post("/api/v1/snapshots/%d/ask" % sid,
+                        json={"decision": "confirm"}, headers=ch)
+            fb = c.get("/api/v1/reminders/feedback?limit=20").json()["feedback"]
+            mine = [f for f in fb if f.get("round_id") == "ask:%d" % ask1["id"]]
+            check("S12 首次表态成功", d1.status_code == 200, "code=%d" % d1.status_code)
+            check("S12 重复表态被终态守卫拒绝（不重复生效）",
+                  d2.status_code == 409, "code=%d" % d2.status_code)
+            check("S12 重复表态不写第二条反馈", len(mine) == 1,
+                  "反馈条数=%d" % len(mine))
+        else:
+            check("S12 跳过（本轮无 ask）", False, "ask 未产生，无法验证反馈链路")
+
         # ---- S10 故障定位一览（环节 + 负责修复的课）----
         evs = c.get("/api/v1/ingest/events?limit=20").json()["events"]
         kinds = [e["kind"] for e in evs]
@@ -308,6 +378,8 @@ def main():
             ("S7 批内乱序", "乱序", "批内 seq 单调性守卫 (seq_out_of_order)", "服务端课"),
             ("S8 跨批相交", "重复/损坏", "跨批相交守卫 (seq_regressed)", "服务端课"),
             ("S9 提醒重放", "重复", "提醒门去重 (dedup_replay, fire_count)", "服务端课(界面课展示)"),
+            ("S11 迟到旧观测", "迟到/乱序", "来源事件按观测时刻取当前 (sources._last_event)", "服务端课"),
+            ("S12 重复表态", "重复", "询问终态守卫 (ask_not_open) + 反馈只记有效结论", "服务端课(界面课展示)"),
         ]
         for name, kind, link, owner in rows:
             print("  %-26s %-5s 定位=%s  修复=%s" % (name, kind, link, owner))

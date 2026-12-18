@@ -9,6 +9,17 @@
   const PANEL = document.getElementById('src_panel');
   if (!PANEL) return;
 
+  // 页面可能部署在 /groups/<账号>/ 子路径下，接口一律相对当前页面
+  const API_ROOT = (() => {
+    if (location.protocol === 'file:') {
+      try {
+        return (localStorage.getItem('api_base') || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+      } catch (e) { return 'http://127.0.0.1:8000'; }
+    }
+    return new URL('.', location.href).pathname.replace(/\/+$/, '');
+  })();
+  const api = p => API_ROOT + p;
+
   const SRC_LABEL = { gnss: 'GNSS 定位', imu: '惯性', net: '网络' };
   const STATUS_LABEL = {
     not_attempted: '未尝试', failed: '失败', success: '正常', stale: '陈旧',
@@ -25,7 +36,7 @@
 
   async function refresh() {
     try {
-      const r = await fetch('/api/v1/devices', { cache: 'no-store' });
+      const r = await fetch(api('/api/v1/devices'), { cache: 'no-store' });
       if (!r.ok) throw new Error('devices ' + r.status);
       const j = await r.json();
       const devs = j.devices || [];
@@ -44,8 +55,8 @@
         card.appendChild(macLine);
         PANEL.appendChild(card);
 
-        const rr = await fetch('/api/v1/devices/' + encodeURIComponent(d.device_mac) +
-                               '/sources', { cache: 'no-store' });
+        const rr = await fetch(api('/api/v1/devices/' + encodeURIComponent(d.device_mac) +
+                               '/sources'), { cache: 'no-store' });
         if (!rr.ok) continue;
         const sj = await rr.json();
         for (const [src, s] of Object.entries(sj.source_states || {})) {
@@ -64,8 +75,8 @@
         card.appendChild(note);
 
         // 第11周：三层上下文（原始观测/派生状态/交互决策）—— 已知事实＋待确认信息
-        const cr = await fetch('/api/v1/context?device_mac=' +
-          encodeURIComponent(d.device_mac), { cache: 'no-store' });
+        const cr = await fetch(api('/api/v1/context?device_mac=' +
+          encodeURIComponent(d.device_mac)), { cache: 'no-store' });
         if (cr.ok) {
           const cj = await cr.json();
           const ctxBlock = document.createElement('div');

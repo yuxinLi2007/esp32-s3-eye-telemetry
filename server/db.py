@@ -35,8 +35,32 @@ CREATE TABLE IF NOT EXISTS batches (
     -- 第2周：非空表示这批样本是某条远程指令采的，而不是连续流的一部分。
     -- 两个流的 seq 各自独立计数，混在一起算缺口会把指令采集误报成丢样，
     -- 所以这个字段同时是 query_readings / find_gaps 的分流依据。
-    request_id         TEXT
+    request_id         TEXT,
+    -- 第15周：去重键的组成部分。request_id（指令采集）或 ''（连续流）。
+    -- 去重键 = (device_mac, boot_id, stream_key, seq_first, seq_last)：
+    -- 同一流内 seq 范围相同的第二次投递 = 网络重试 / 应答丢失后的重发，
+    -- 不重复入库（见 ensure_dedup_index 的唯一索引与 insert_batch_ex）。
+    -- 单独一列而不是直接对 request_id 建唯一索引，是因为 SQLite 的 UNIQUE
+    -- 把 NULL 当互不相同——连续流（request_id 为 NULL）就永远去不了重。
+    stream_key         TEXT NOT NULL DEFAULT ''
 );
+
+-- 第15周：入库链路的去重 / 拒绝事件审计。被去重拦截的重复投递、被乱序/重叠
+-- 守卫拒绝的批次，都必须留下记录——"失败必须可见"是项目的底线：
+-- 光给设备一个 409 而不留痕迹，就等于把故障定位的责任推回给端侧。
+CREATE TABLE IF NOT EXISTS ingest_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    t_server_ms  INTEGER NOT NULL,
+    device_mac   TEXT    NOT NULL,
+    boot_id      TEXT    NOT NULL,
+    stream_key   TEXT    NOT NULL DEFAULT '',
+    seq_first    INTEGER,
+    seq_last     INTEGER,
+    kind         TEXT    NOT NULL,   -- deduped | seq_regressed | seq_out_of_order
+    detail       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_events ON ingest_events (t_server_ms);
 
 CREATE TABLE IF NOT EXISTS readings (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,6 +121,49 @@ def migrate(conn):
             "CREATE INDEX IF NOT EXISTS idx_batches_request ON batches (request_id)"
         )
         conn.commit()
+    if "stream_key" not in cols:
+        conn.execute(
+            "ALTER TABLE batches ADD COLUMN stream_key TEXT NOT NULL DEFAULT ''"
+        )
+        # 回填：已有的指令批次（request_id 非空）按 request_id 记流键。
+        # 必须在建唯一索引之前做，否则历史行全是 ''，会把不同指令的批次撞成"重复"。
+        conn.execute(
+            "UPDATE batches SET stream_key = request_id"
+            " WHERE request_id IS NOT NULL AND request_id != ''"
+        )
+        conn.commit()
+    return conn
+
+
+def ensure_dedup_index(conn):
+    """建去重唯一索引（两阶段，避免历史脏数据让服务起不来）。
+
+    不在 SCHEMA 里建：老库若在去重功能引入之前已经存在真正重复的批次
+    （先前的重发结果），CREATE UNIQUE INDEX 会直接失败、服务起不来。
+    这里先查重：有重复就按"最早到达者保留"清理（readings 随 ON DELETE CASCADE
+    一并删掉，删的本来就是重复投递的副本），再建索引。
+    """
+    conn.execute(
+        "UPDATE batches SET stream_key = request_id"
+        " WHERE request_id IS NOT NULL AND request_id != ''"
+        " AND (stream_key IS NULL OR stream_key = '')"
+    )
+    try:
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS uq_batches_stream ON batches
+               (device_mac, boot_id, stream_key, seq_first, seq_last)"""
+        )
+    except sqlite3.OperationalError:
+        conn.execute(
+            """DELETE FROM batches WHERE id NOT IN (
+                   SELECT MIN(id) FROM batches
+                   GROUP BY device_mac, boot_id, stream_key, seq_first, seq_last)"""
+        )
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS uq_batches_stream ON batches
+               (device_mac, boot_id, stream_key, seq_first, seq_last)"""
+        )
+    conn.commit()
     return conn
 
 
@@ -107,6 +174,7 @@ def init_db(path):
     # 先 migrate 补列（表不存在时是空操作），再建表建索引。
     migrate(conn)
     conn.executescript(SCHEMA)
+    ensure_dedup_index(conn)
     conn.commit()
     return conn
 
@@ -126,53 +194,150 @@ def trust_level(ntp_synced, ntp_sync_age_s):
     return "ntp_expired"
 
 
-def insert_batch(conn, meta):
-    """meta: dict，含 device_mac/boot_id/... 和 readings 列表。返回 batch id。"""
-    cur = conn.execute(
-        """INSERT INTO batches
-           (device_mac, boot_id, fw_version, seq_first, seq_last, n_readings,
-            dropped_since_last, ntp_synced, ntp_sync_age_s, t_device_ntp_ms,
-            t_server_recv_ms, source_ip, source_ua, request_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            meta["device_mac"],
-            meta["boot_id"],
-            meta.get("fw_version"),
-            meta["seq_first"],
-            meta["seq_last"],
-            len(meta["readings"]),
-            meta.get("dropped_since_last", 0),
-            1 if meta.get("ntp_synced") else 0,
-            meta.get("ntp_sync_age_s"),
-            meta.get("t_device_ntp_ms"),
-            meta["t_server_recv_ms"],
-            meta.get("source_ip"),
-            meta.get("source_ua"),
-            meta.get("request_id"),
-        ),
-    )
-    batch_id = cur.lastrowid
-    conn.executemany(
-        """INSERT INTO readings
-           (batch_id, device_mac, boot_id, seq, t_device_ms, ax, ay, az, spl_db)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        [
+def _stream_key_of(meta):
+    """流键：指令采集样本按 request_id 独立成流，连续流为空串。"""
+    rid = meta.get("request_id") or ""
+    return rid.strip()
+
+
+def find_batch(conn, device_mac, boot_id, stream_key, seq_first, seq_last):
+    """按去重键找已存在的批次（不存在返回 None）。"""
+    return conn.execute(
+        """SELECT * FROM batches WHERE device_mac=? AND boot_id=? AND stream_key=?
+           AND seq_first=? AND seq_last=? LIMIT 1""",
+        (device_mac, boot_id, stream_key, seq_first, seq_last),
+    ).fetchone()
+
+
+def find_overlap(conn, device_mac, boot_id, stream_key, seq_first, seq_last):
+    """新批次 [seq_first, seq_last] 是否与同一流内已有批次的范围相交。
+
+    相交（且不是整段完全相同的重复键）意味着这批数据里有一部分 seq
+    已经在库里存在——重复 / 损坏投递。返回命中的那条旧批次或 None。
+    判定式：旧批次 [f0,l0] 与之相交 ⇔ f0 <= 新l1 且 l0 >= 新f1。
+    """
+    return conn.execute(
+        """SELECT * FROM batches WHERE device_mac=? AND boot_id=? AND stream_key=?
+           AND seq_first <= ? AND seq_last >= ? LIMIT 1""",
+        (device_mac, boot_id, stream_key, seq_last, seq_first),
+    ).fetchone()
+
+
+def insert_batch_ex(conn, meta):
+    """入库一个批次，带第15周的去重。
+
+    返回 {"batch_id": int, "deduped": bool, "row": dict}：
+      - 去重键 = (device_mac, boot_id, stream_key, seq_first, seq_last)。
+        同一流内 seq 范围相同 = 网络重试 / 应答丢失后的重发：不重复入库，
+        返回已存在的那条（首达者留档，迟到者不覆盖任何字段）。
+      - 并发下的双投有唯一索引兜底（uq_batches_stream），撞了就读回旧行。
+    调用方（app.ingest）负责在调用前做批内乱序与跨批相交守卫——
+    这里只负责"怎么落库"。
+    """
+    stream_key = _stream_key_of(meta)
+    mac = meta["device_mac"]
+    boot = meta["boot_id"]
+    f, l = meta["seq_first"], meta["seq_last"]
+    existing = find_batch(conn, mac, boot, stream_key, f, l)
+    if existing is not None:
+        return {"batch_id": existing["id"], "deduped": True, "row": dict(existing)}
+    try:
+        cur = conn.execute(
+            """INSERT INTO batches
+               (device_mac, boot_id, fw_version, seq_first, seq_last, n_readings,
+                dropped_since_last, ntp_synced, ntp_sync_age_s, t_device_ntp_ms,
+                t_server_recv_ms, source_ip, source_ua, request_id, stream_key)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                batch_id,
-                meta["device_mac"],
-                meta["boot_id"],
-                r["seq"],
-                r["t_device_ms"],
-                r.get("ax"),
-                r.get("ay"),
-                r.get("az"),
-                r.get("spl_db"),
-            )
-            for r in meta["readings"]
-        ],
+                mac,
+                boot,
+                meta.get("fw_version"),
+                f,
+                l,
+                len(meta["readings"]),
+                meta.get("dropped_since_last", 0),
+                1 if meta.get("ntp_synced") else 0,
+                meta.get("ntp_sync_age_s"),
+                meta.get("t_device_ntp_ms"),
+                meta["t_server_recv_ms"],
+                meta.get("source_ip"),
+                meta.get("source_ua"),
+                meta.get("request_id"),
+                stream_key,
+            ),
+        )
+        batch_id = cur.lastrowid
+        conn.executemany(
+            """INSERT INTO readings
+               (batch_id, device_mac, boot_id, seq, t_device_ms, ax, ay, az, spl_db)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            [
+                (
+                    batch_id,
+                    mac,
+                    boot,
+                    r["seq"],
+                    r["t_device_ms"],
+                    r.get("ax"),
+                    r.get("ay"),
+                    r.get("az"),
+                    r.get("spl_db"),
+                )
+                for r in meta["readings"]
+            ],
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        text = str(exc)
+        if "uq_batches_stream" in text or "stream_key" in text:
+            # 并发双投：另一个请求先把同键写进去了。返回它那条，不重复入库。
+            conn.rollback()
+            old = find_batch(conn, mac, boot, stream_key, f, l)
+            if old is not None:
+                return {"batch_id": old["id"], "deduped": True, "row": dict(old)}
+            raise
+        raise
+    return {"batch_id": batch_id, "deduped": False,
+            "row": dict(get_row_batch(conn, batch_id))}
+
+
+def get_row_batch(conn, batch_id):
+    row = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
+    return row
+
+
+def insert_batch(conn, meta):
+    """入库一个批次，返回 batch id（第15周起同键重复投递返回首达那条的 id）。
+
+    保持原签名：早期测试与工具直接调用它，返回类型不变。
+    """
+    return insert_batch_ex(conn, meta)["batch_id"]
+
+
+def record_ingest_event(conn, *, device_mac, boot_id, stream_key="",
+                        seq_first=None, seq_last=None, kind, detail=None,
+                        t_server_ms=None):
+    """记一条入库链路的去重 / 拒绝事件（第15周），使拦截可见、可定位。"""
+    if t_server_ms is None:
+        t_server_ms = int(time.time() * 1000)
+    cur = conn.execute(
+        """INSERT INTO ingest_events
+           (t_server_ms, device_mac, boot_id, stream_key, seq_first, seq_last,
+            kind, detail)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (t_server_ms, device_mac, boot_id, stream_key, seq_first, seq_last,
+         kind, str(detail)[:300] if detail else None),
     )
     conn.commit()
-    return batch_id
+    return cur.lastrowid
+
+
+def list_ingest_events(conn, limit=50):
+    """最近 N 条入库去重/拒绝事件（倒序）。只读审计。"""
+    rows = conn.execute(
+        "SELECT * FROM ingest_events ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def query_readings(conn, since_ms=None, limit=2000, device_mac=None,

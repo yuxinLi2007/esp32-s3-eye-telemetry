@@ -116,6 +116,7 @@ esp32-s3-eye-telemetry/
     ├── commands.py                  远程指令状态机：唯一一份实现，板端与测试共用编解码
     ├── test_ingest.py               27 项测试（第1周）
     ├── test_commands.py             80 项测试（第2周）
+    ├── test_week15_duplicates.py    15 项测试（第15周：去重/乱序/过期/取消/补传/提醒重放）
     ├── requirements.txt
     ├── static/
     │   ├── index.html               主界面：图表、指标卡、采集开关、指令面板骨架
@@ -125,6 +126,7 @@ esp32-s3-eye-telemetry/
     │   ├── fix_firewall.ps1         修防火墙：禁用全局入站拦截 + 放行端口（自动提权）
     │   ├── fault_inject.py          故障注入：主动制造失败以验证"失败可见"
     │   ├── command_sim.py           假设备模拟器 + 故障注入，打真实 HTTP（162 断言）
+    │   ├── demo_week15.py           第15周：重复/乱序/超时/服务不可用联调（26 项，自举隔离服务端）
     │   ├── seed_ui.py               为 ui_check 预置确定性演示数据（丢样/重启/停止/未同步）
     │   └── ui_check.mjs             DOM 打桩跑界面脚本，断言报警判定与前端防抖
     ├── .env.example                 配置模板 → 复制成 .env
@@ -695,6 +697,30 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
 - **诚实边界**：目标设备（板端模型）尚未接入，本周完成的是**近端边缘**验证；
   端侧推理验收待补，不能用本地规则输出替代。
 
+### 重复、迟到与过期任务（第15周）
+
+本周问题：**网络恢复后旧命令到达，系统会不会再次提醒或执行已经取消的任务？**
+
+| 方法 | 路径 | 鉴权 | 作用 |
+|---|---|---|---|
+| POST | `/api/v1/ingest` | `X-Ingest-Token` | 采集链路加入 批次去重（同流同 seq 范围重发不重复入库，返回 `deduped:true` + `X-Deduped:1`）＋ 批内乱序守卫（400 `seq_out_of_order`）＋ 跨批相交守卫（409 `seq_regressed`）；来源事件按 `(device, source, t_obs_ms, replay)` 事件级去重 |
+| GET | `/api/v1/ingest/events` | 匿名只读 | 去重/拒绝审计：每条拦截带 device_mac、boot_id、seq 范围与中文原因，**任一故障可反查定位** |
+| POST | `/api/v1/commands` | `X-Control-Token` | 同 `client_token` 重复下发返回 200 + `deduped`（既有，本周补显式测试） |
+| POST | `/api/v1/commands/{rid}/result` | `X-Ingest-Token` | 终态守卫（既有）：取消/过期/超时后的迟到回执一律 409 `already_terminal`，**取消/过期任务不复活** |
+| POST | `/api/v1/snapshots/{id}/analyze` | `X-Control-Token` | 同一事件重放不重复提醒（既有提醒门 `dedup_replay`，本周补显式测试） |
+
+- **三个口径（共同用例的落点）**：
+  - **补传的观测仍可作为历史记录**：批次去重只拦"同一流内 seq 范围完全相同"的第二次投递；
+    迟到但不重叠的批次照常入库，观测时刻保留原值、接收时刻用服务端真实新值；
+  - **过期控制任务不能继续执行**：`sweep()` 惰性结算，过期/超时/撤销立即进终态，领取接口不可能发出终态指令；
+  - **取消结果优先级**：终态不可改——迟到的 done/failed/进度回退/迟到的图一律 409，界面上刚显示的终态不会凭空变回成功。
+- **联调旋钮**：`COMMAND_TTL_MS`（环境变量，默认各操作自带 ttl）用于把"过期不复活"做成确定性短时序。
+- **三课联调记录**：共同用例表、故障定位环节、各课负责的修复、剩余问题与补验安排见
+  [`server/docs/week15-exception-sequence.md`](server/docs/week15-exception-sequence.md)；
+  执行端 `python tools/demo_week15.py`（自举隔离服务端，26 项真实 HTTP 断言：
+  重复 / 乱序 / 超时（过期）/ 服务不可用→恢复 四类注入全过）。
+- **验收**：`python -m pytest test_week15_duplicates.py -q`（15 项）；全量 `286 passed` 无回归。
+
 ### 数据契约
 
 #### `POST /api/v1/ingest` → 201，请求头 `X-Ingest-Token`
@@ -777,10 +803,11 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
 
 ```bash
 cd server
-python -m pytest -q                       # 全量 271 项（含第12/13周补齐：test_week12_extra / test_week13_local）
+python -m pytest -q                       # 全量 286 项（含第12/13周补齐与第15周：test_week12_extra / test_week13_local / test_week15_duplicates）
 node tools/ui_check.mjs                   # 对着真实服务端跑界面脚本
 node tools/ui_check.mjs --origin http://127.0.0.1:8001
 python tools/command_sim.py --url http://127.0.0.1:8002   # 端到端 162 项断言
+python tools/demo_week15.py               # 第15周：重复/乱序/超时/服务不可用 26 项联调断言
 ```
 
 指令通道是"服务端 / 设备 / 网页"三方异步交互，`TestClient` 那种串行假客户端盖不住时序问题

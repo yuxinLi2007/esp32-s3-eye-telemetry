@@ -51,9 +51,30 @@ CREATE INDEX IF NOT EXISTS idx_source_events_dev
     ON source_events (device_mac, source, t_obs_ms DESC);
 """
 
+# 第15周：来源事件的去重键。一次观测 = (设备, 来源, 观测时刻, 是否回放)。
+# 同一观测在网络上重放（应答丢失后的重发 / 重复投递）只记一次，首达者留档。
+# 与批次去重（db.uq_batches_stream）口径一致：都是"同一事件重复到达只产生一次效果"。
+# 注意：这不是"观测去重会把不同观测误伤"——不同观测的 t_obs_ms 不同，
+# 迟到的补传（旧观测时刻）照常入库，去重只拦"一模一样的第二次到达"。
+UNIQUE_EVENT_IDX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_source_events ON source_events "
+    "(device_mac, source, t_obs_ms, replay)"
+)
+
 
 def ensure_schema(conn):
     conn.executescript(SCHEMA)
+    # 老库可能存过重复事件（去重引入之前的重发结果）：先按最小 id 保留清理再建索引，
+    # 否则 CREATE UNIQUE INDEX 会失败、服务起不来（与 db.ensure_dedup_index 同理）。
+    try:
+        conn.execute(UNIQUE_EVENT_IDX)
+    except Exception:
+        conn.execute(
+            """DELETE FROM source_events WHERE id NOT IN (
+                   SELECT MIN(id) FROM source_events
+                   GROUP BY device_mac, source, t_obs_ms, replay)"""
+        )
+        conn.execute(UNIQUE_EVENT_IDX)
     conn.commit()
 
 
@@ -64,7 +85,11 @@ def now_ms():
 # ---------------------------------------------------------------- 写入
 def record(conn, *, device_mac, boot_id, source, state, t_obs_ms, t_recv_ms,
            raw=None, replay=False, batch_id=None):
-    """记录一条来源事件（原始观测原样保留在 raw JSON 里）。"""
+    """记录一条来源事件（原始观测原样保留在 raw JSON 里）。
+
+    第15周：同一观测重复到达只记一次（幂等）。返回 (event_id, inserted)：
+      inserted=False 表示该观测之前已到达过（首达者留档，重放不覆盖任何字段）。
+    """
     ensure_schema(conn)
     if source not in SOURCES_EVENT:
         raise ValueError("source 无效：%r（可用：%s）"
@@ -75,35 +100,49 @@ def record(conn, *, device_mac, boot_id, source, state, t_obs_ms, t_recv_ms,
         """INSERT INTO source_events
            (device_mac, boot_id, source, state, t_obs_ms, t_recv_ms,
             replay, raw, batch_id)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(device_mac, source, t_obs_ms, replay) DO NOTHING""",
         (device_mac, boot_id, source, state, int(t_obs_ms), int(t_recv_ms),
          1 if replay else 0,
          json.dumps(raw, ensure_ascii=False) if raw is not None else None,
          batch_id),
     )
     conn.commit()
-    return cur.lastrowid
+    if cur.rowcount == 0:
+        # 重复到达：返回首达那条的 id（并发下用 SELECT 兜底：ON CONFLICT 的分支
+        # 返回 lastrowid=-1，读不出来，必须查一次）。
+        row = conn.execute(
+            "SELECT id FROM source_events WHERE device_mac=? AND source=?"
+            " AND t_obs_ms=? AND replay=? LIMIT 1",
+            (device_mac, source, int(t_obs_ms), 1 if replay else 0),
+        ).fetchone()
+        return (row["id"] if row else None, False)
+    return (cur.lastrowid, True)
 
 
 def _last_event(conn, device_mac, source, state=None):
-    """该源最近一条"到达"的事件（按接收时刻排序）。
+    """该源**观测时刻最新**的一条事件（不是"最后到达"的那条）。
 
-    语义：最近到达的消息是当前状态的事实来源；而它的**观测时刻**决定年龄与
-    新鲜度（补传按原观测时间解释）。两者分开，正是本周要区分的两件事——
-    不按观测时刻当"最新"，否则一条新到的补传会被更晚观测的旧消息盖掉。
+    第15周修正（迟到/乱序）：当前状态必须由最新的一次*观测*决定，而不是由
+    最后一条*到达*的消息决定。按接收时刻排序会让一条补传的旧观测（断网期间
+    在 10 分钟前采到、恢复后才送达）盖掉一条刚刚采到的新观测——状态于是
+    从 success 倒退成 failed，而年龄仍按观测时刻算出 600s，自相矛盾。
+
+    两种排序的差别只在这类迟到场景，正常顺序下完全等价：
+
+       观测 t=200s 的 ok 先到；随后 t=100s 的 no_fix 补传到达
+         按接收时刻 → 当前 = no_fix（failed），把更晚的观测否掉了（错）
+         按观测时刻 → 当前 = ok（success），旧观测只作为历史留档（对）
+
+    注意这与"补传的观测仍可作为历史记录"并不冲突：事件照常入库、照常出现在
+    历史里，只是不会冒充"当前状态"——历史归历史，当前归当前。
+    同一观测时刻上，真实上报优先于回放（replay）数据。
     """
-    if state:
-        row = conn.execute(
-            "SELECT * FROM source_events WHERE device_mac=? AND source=?"
-            " AND state=? ORDER BY t_recv_ms DESC, id DESC LIMIT 1",
-            (device_mac, source, state),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT * FROM source_events WHERE device_mac=? AND source=?"
-            " ORDER BY t_recv_ms DESC, id DESC LIMIT 1",
-            (device_mac, source),
-        ).fetchone()
+    sql = ("SELECT * FROM source_events WHERE device_mac=? AND source=?"
+           + (" AND state=?" if state else "")
+           + " ORDER BY t_obs_ms DESC, replay ASC, t_recv_ms DESC, id DESC LIMIT 1")
+    args = (device_mac, source) + ((state,) if state else ())
+    row = conn.execute(sql, args).fetchone()
     return dict(row) if row else None
 
 

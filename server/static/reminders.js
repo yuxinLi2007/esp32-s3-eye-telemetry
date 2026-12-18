@@ -11,6 +11,17 @@
   const PANEL = document.getElementById('remind_panel');
   if (!PANEL) return;
 
+  // 页面可能部署在 /groups/<账号>/ 子路径下，接口一律相对当前页面
+  const API_ROOT = (() => {
+    if (location.protocol === 'file:') {
+      try {
+        return (localStorage.getItem('api_base') || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+      } catch (e) { return 'http://127.0.0.1:8000'; }
+    }
+    return new URL('.', location.href).pathname.replace(/\/+$/, '');
+  })();
+  const api = p => API_ROOT + p;
+
   const DASH = window.DASH || null;
   const ctlHeaders = () =>
     (DASH ? DASH.ctlHeaders() : { 'Content-Type': 'application/json' });
@@ -27,14 +38,14 @@
     if (!DASH) return;
     const body = JSON.stringify({ action,
       ...(mac ? { device_mac: mac } : {}) });
-    let r = await fetch('/api/v1/reminders/prefs', {
+    let r = await fetch(api('/api/v1/reminders/prefs'), {
       method: 'POST', headers: ctlHeaders(), body,
     });
     if (r.status === 401 && DASH) {
       const t = window.prompt('服务端设置了 CONTROL_TOKEN，修改提醒偏好需要它：');
       if (!t) throw new Error('未提供 CONTROL_TOKEN');
       DASH.setCtlToken(t);
-      r = await fetch('/api/v1/reminders/prefs', {
+      r = await fetch(api('/api/v1/reminders/prefs'), {
         method: 'POST', headers: ctlHeaders(), body,
       });
     }
@@ -64,11 +75,11 @@
   async function refresh() {
     try {
       const [dr, pr, rr, fr, er] = await Promise.all([
-        fetch('/api/v1/devices', { cache: 'no-store' }),
-        fetch('/api/v1/reminders/prefs', { cache: 'no-store' }),
-        fetch('/api/v1/reminders/report', { cache: 'no-store' }),
-        fetch('/api/v1/reminders/feedback?limit=8', { cache: 'no-store' }),
-        fetch('/api/v1/reminders/events?limit=6', { cache: 'no-store' }),
+        fetch(api('/api/v1/devices'), { cache: 'no-store' }),
+        fetch(api('/api/v1/reminders/prefs'), { cache: 'no-store' }),
+        fetch(api('/api/v1/reminders/report'), { cache: 'no-store' }),
+        fetch(api('/api/v1/reminders/feedback?limit=8'), { cache: 'no-store' }),
+        fetch(api('/api/v1/reminders/events?limit=6'), { cache: 'no-store' }),
       ]);
       if (!dr.ok || !pr.ok || !rr.ok) throw new Error('reminders ' + dr.status);
       const devs = (await dr.json()).devices || [];
@@ -92,7 +103,7 @@
 
         let p = null;
         try {
-          const r2 = await fetch('/api/v1/reminders/prefs' +
+          const r2 = await fetch(api('/api/v1/reminders/prefs') +
             (mac ? '?device_mac=' + encodeURIComponent(mac) : ''), { cache: 'no-store' });
           if (r2.ok) p = (await r2.json()).channels.vision_ask;
         } catch (e) { /* 单卡失败不影响其它卡 */ }

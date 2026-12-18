@@ -16,6 +16,7 @@
 """
 
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -107,6 +108,20 @@ OPS = {
                 "done 回执前必须先传图；图像记录带采集时刻（服务端接收时刻为权威）",
     },
 }
+
+# 第15周：命令有效期的联调旋钮（环境变量，默认 None = 各操作自带 ttl_ms）。
+# 联调/异常序列测试要把"过期后不复活"做成确定性的短时序（比如 ttl=2 秒），
+# 不能等真实 30 秒；运营上也可能想要统一调短/调长领取窗口。
+# 注意：这个覆盖只影响"领取有效期"，不影响执行超时（timeout_ms）。
+_ttl_override = os.environ.get("COMMAND_TTL_MS")
+if _ttl_override:
+    try:
+        _ttl_int = int(_ttl_override)
+    except ValueError:
+        _ttl_int = 0
+    if _ttl_int > 0:
+        for _spec in OPS.values():
+            _spec["ttl_ms"] = _ttl_int
 
 # 下发速率限制：同一台设备同时在飞的指令数上限。
 # 没有它，一次连点就能排下几百条指令，板子会按队列老老实实执行几分钟，

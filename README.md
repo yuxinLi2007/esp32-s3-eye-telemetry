@@ -8,6 +8,17 @@
 
 ---
 
+## 🖥️ 在线访问（部署在试运行平台）
+
+> 网页已部署到试运行平台，点下面的链接直接打开（浏览器弹出账号密码时，用管理员发放的本组账号登录，与本仓库 `deploy/liyuxin/` 说明一致）：
+
+**[👉 打开在线网页 http://123.58.43.162/groups/liyuxin/](http://123.58.43.162/groups/liyuxin/)**
+
+网页上展示的是 `data/sample/telemetry-sample.db` 里的真实数据快照（最近 3 小时/5,299 批/117,783 条 readings，含照片与录音）。
+平台只读运行环境与部署步骤见 [`deploy/liyuxin/README.md`](deploy/liyuxin/README.md)。
+
+---
+
 ## 三条核心要求
 
 | 要求 | 具体做法 |

@@ -35,6 +35,7 @@ except Exception:
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SERVER_DIR))   # 直连同一个库做"历史留档"的实证断言
+import commands  # noqa: E402   # 生产同一状态机，用于确定性注入"执行超时"
 import db  # noqa: E402
 HOST = "127.0.0.1"
 # 每个场景一台设备：claim 按 MAC 取"最早一条 pending"，场景共用一台设备
@@ -44,6 +45,7 @@ MAC_B = "94:A9:90:1C:6F:D2"   # S2 取消后不复活
 MAC_C = "94:A9:90:1C:6F:D3"   # S3 过期不执行
 MAC_D = "94:A9:90:1C:6F:D4"   # S9 图像指令 + 提醒重放
 MAC_E = "94:A9:90:1C:6F:D5"   # S4-S6 入库链路（服务不可用/补传/去重）
+MAC_G = "94:A9:90:1C:6F:D7"   # S13 执行超时
 BOOT = "W15B1"
 FW = "0.15.0"
 INGEST = "w15-ingest-token"
@@ -250,15 +252,25 @@ def main():
               rs7.status_code == 400
               and rs7.json()["detail"]["code"] == "seq_out_of_order")
 
-        # ---- S8 跨批相交（部分重复的损坏投递）----
+        # ---- S8 跨批相交（应答丢失后的盲重传：旧段+新段）----
+        # 联调修复前整批 409 seq_regressed，新 seq 随旧段一起被丢、
+        # 固件因非 201 不推进缓冲而永久重试。现在按 seq 增量落库。
         c.post("/api/v1/ingest",
                json=ingest_body(boot="W15-OVL", seqs=(0, 1)), headers=ih)
         rs8 = c.post("/api/v1/ingest",
                      json=ingest_body(boot="W15-OVL", seqs=(1, 2), t0=500),
                      headers=ih)
-        check("S8 相交批次 409 seq_regressed",
-              rs8.status_code == 409
-              and rs8.json()["detail"]["code"] == "seq_regressed")
+        check("S8 相交投递返回 201 + partial（固件可推进缓冲）",
+              rs8.status_code == 201 and rs8.json()["partial"] is True,
+              "code=%d body=%s" % (rs8.status_code, rs8.text[:120]))
+        check("S8 旧 seq 跳过、新 seq 落库（1 跳过 / 1 新增）",
+              rs8.json()["n_skipped"] == 1 and rs8.json()["n_accepted"] == 1,
+              "skipped=%s accepted=%s" % (rs8.json().get("n_skipped"),
+                                          rs8.json().get("n_accepted")))
+        q8 = c.get("/api/v1/readings?limit=100").json()["readings"]
+        seq8 = sorted(x["seq"] for x in q8 if x["boot_id"] == "W15-OVL")
+        check("S8 相交后同一 seq 不出现两次", seq8 == [0, 1, 2],
+              "seq=%s" % seq8)
 
         # ---- S9 提醒重放去重：同一画面被 analyze 两次只问一次 ----
         ri = create("image", "w15-img1", mac=MAC_D).json()["command"]["request_id"]
@@ -358,11 +370,45 @@ def main():
         else:
             check("S12 跳过（本轮无 ask）", False, "ask 未产生，无法验证反馈链路")
 
+        # ---- S13 真正的"执行超时"注入（与 S3 的 TTL 领取过期明确区分）----
+        # claim → running(progress=0) → 静默超过 timeout_ms → timeout 终态
+        # → 迟到 done 被拒。用生产同一个 sweep() 把 now 推到截止之后，
+        # 确定性，不 sleep 撞时序。
+        rid13 = create("ping", "w15-t13", mac=MAC_G).json()["command"]["request_id"]
+        claim(mac=MAC_G)
+        pr13 = c.post("/api/v1/commands/%s/result" % rid13,
+                      json={"state": "running", "progress": 0, "boot_id": BOOT},
+                      headers=ih)
+        st13a = c.get("/api/v1/commands/%s" % rid13).json()["command"]["state"]
+        check("S13 领取后进入 RUNNING（progress=0）",
+              pr13.status_code == 200 and st13a == "running",
+              "code=%d state=%s" % (pr13.status_code, st13a))
+        _c13 = db.connect(db_path)
+        _r13 = _c13.execute(
+            "SELECT t_last_event_ms, timeout_ms FROM commands WHERE request_id=?",
+            (rid13,)).fetchone()
+        moved13 = commands.sweep(
+            _c13, now=_r13["t_last_event_ms"] + _r13["timeout_ms"] + 1)
+        _c13.close()
+        check("S13 静默由 sweep 结算成 timeout 终态",
+              any(r == rid13 and to == "timeout" for r, _f, to in moved13),
+              "moved=%s" % (moved13,))
+        st13 = c.get("/api/v1/commands/%s" % rid13).json()["command"]["state"]
+        check("S13 界面读到的状态是 timeout", st13 == "timeout", "state=%s" % st13)
+        late13 = c.post("/api/v1/commands/%s/result" % rid13,
+                        json={"state": "done", "boot_id": BOOT}, headers=ih)
+        check("S13 超时后迟到的 done 被终态守卫拒绝",
+              late13.status_code == 409,
+              "code=%d" % late13.status_code)
+        check("S13 timeout 不复活",
+              c.get("/api/v1/commands/%s" % rid13).json()["command"]["state"]
+              == "timeout")
+
         # ---- S10 故障定位一览（环节 + 负责修复的课）----
         evs = c.get("/api/v1/ingest/events?limit=20").json()["events"]
         kinds = [e["kind"] for e in evs]
         check("S10 所有拦截都留痕可定位", "deduped" in kinds
-              and "seq_out_of_order" in kinds and "seq_regressed" in kinds,
+              and "seq_out_of_order" in kinds and "partial_overlap" in kinds,
               "kinds=%s" % sorted(set(kinds)))
         check("S10 拦截记录带可读原因",
               all(e.get("detail") for e in evs[:8]))
@@ -376,10 +422,11 @@ def main():
             ("S5 恢复后补传", "补传", "观测按新接收时刻留档（历史）", "服务端课"),
             ("S6 重复批次", "重复", "批次去重键 (mac,boot,stream,seq 范围)", "服务端课"),
             ("S7 批内乱序", "乱序", "批内 seq 单调性守卫 (seq_out_of_order)", "服务端课"),
-            ("S8 跨批相交", "重复/损坏", "跨批相交守卫 (seq_regressed)", "服务端课"),
+            ("S8 跨批相交", "重复/补传", "按 seq 增量落库 (seen_seqs, partial_overlap)", "服务端课"),
             ("S9 提醒重放", "重复", "提醒门去重 (dedup_replay, fire_count)", "服务端课(界面课展示)"),
             ("S11 迟到旧观测", "迟到/乱序", "来源事件按观测时刻取当前 (sources._last_event)", "服务端课"),
             ("S12 重复表态", "重复", "询问终态守卫 (ask_not_open) + 反馈只记有效结论", "服务端课(界面课展示)"),
+            ("S13 执行超时", "超时", "RUNNING 静默 sweep→timeout + 终态守卫", "服务端课"),
         ]
         for name, kind, link, owner in rows:
             print("  %-26s %-5s 定位=%s  修复=%s" % (name, kind, link, owner))

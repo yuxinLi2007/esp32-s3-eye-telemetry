@@ -13,9 +13,11 @@
      - 过期后不可再领取、迟到回执被终态守卫拒绝；
      - 执行超时后迟到的 done 无法把 timeout 改写成成功；
   3. 任一故障能定位到具体环节：
-     - 批内乱序 → 400 seq_out_of_order；跨批相交 → 409 seq_regressed；
+     - 批内乱序 → 400 seq_out_of_order；跨批相交 → 增量补录并留痕 partial_overlap；
      - 每次拦截都写 ingest_events 审计，可通过 GET /api/v1/ingest/events 反查；
-  4. 补传观测仍可作为历史记录（不重叠的迟到批次照常入库，观测时刻保留）。
+  4. 补传观测仍可作为历史记录（不重叠的迟到批次照常入库，观测时刻保留）；
+  5. 联调修复：按 seq 增量落库，盲重传"旧段+新段"不丢新样本，
+     范围相同但内容不同的补传不被误判成重复。
 
 时间一律用可注入的假时钟（换掉 commands.now_ms），不 sleep。
 """
@@ -237,15 +239,62 @@ class TestIngestOutOfOrder:
         ev = client.get("/api/v1/ingest/events").json()["events"]
         assert ev and ev[0]["kind"] == "seq_out_of_order"
 
-    def test_cross_batch_overlap_rejected(self, client):
+    def _seqs(self, client):
+        return sorted(x["seq"] for x in
+                      client.get("/api/v1/readings").json()["readings"])
+
+    def test_cross_batch_overlap_incremental(self, client):
+        """相交投递：旧 seq 不重复、新 seq 照常落库，返回 201 让设备推进缓冲。
+
+        联调修复前这里整批 409 seq_regressed，新样本随旧段一起被丢掉。
+        """
         client.post("/api/v1/ingest", json=batch(boot_id="B3", seqs=(0, 1)))
         r = client.post("/api/v1/ingest",
                         json=batch(boot_id="B3", seqs=(1, 2), t0=500))
-        assert r.status_code == 409, r.text
-        assert r.json()["detail"]["code"] == "seq_regressed"
-        assert client.get("/api/v1/status").json()["total_readings"] == 2
+        assert r.status_code == 201, r.text
+        j = r.json()
+        assert j["partial"] is True
+        assert j["n_skipped"] == 1 and j["n_accepted"] == 1
+        assert self._seqs(client) == [0, 1, 2]
+        assert client.get("/api/v1/status").json()["total_readings"] == 3
         ev = client.get("/api/v1/ingest/events").json()["events"]
-        assert ev[0]["kind"] == "seq_regressed"
+        assert ev[0]["kind"] == "partial_overlap" and ev[0]["detail"]
+
+    def test_blind_retransmit_never_loses_new_samples(self, client):
+        """P0-1 回归：应答丢失后设备盲重传"旧段+新段"的连续区间。
+
+        审核老师构造的序列：首传 0..4，重发 2..6 / 4..8 / 6..10。
+        修复前相交即 409，seq=5 永久丢失且固件缓冲不推进。
+        """
+        assert client.post(
+            "/api/v1/ingest",
+            json=batch(boot_id="BR", seqs=tuple(range(0, 5)))).status_code == 201
+        for lo in (2, 4, 6):
+            r = client.post("/api/v1/ingest",
+                            json=batch(boot_id="BR", seqs=tuple(range(lo, lo + 5))))
+            assert r.status_code == 201, (lo, r.text)
+        assert self._seqs(client) == list(range(0, 11)), self._seqs(client)
+        assert client.get("/api/v1/status").json()["total_readings"] == 11
+
+    def test_same_range_different_content_is_not_deduped(self, client):
+        """P0-2 回归：min/max 相同但内容不同，补传必须补齐中间样本。"""
+        assert client.post("/api/v1/ingest",
+                           json=batch(boot_id="NC", seqs=(0, 1, 5))).status_code == 201
+        r = client.post("/api/v1/ingest",
+                        json=batch(boot_id="NC", seqs=tuple(range(0, 6))))
+        assert r.status_code == 201, r.text
+        assert r.json()["deduped"] is False and r.json()["partial"] is True
+        assert r.json()["n_skipped"] == 3 and r.json()["n_accepted"] == 3
+        assert self._seqs(client) == [0, 1, 2, 3, 4, 5], self._seqs(client)
+
+    def test_pure_retransmit_returns_201_to_let_firmware_advance(self, client):
+        """纯重复投递也回 201：固件只在 201 时推进缓冲，4xx 会让它永久重试旧段。"""
+        client.post("/api/v1/ingest", json=batch(boot_id="PR", seqs=(0, 1, 2)))
+        r = client.post("/api/v1/ingest", json=batch(boot_id="PR", seqs=(1, 2)))
+        assert r.status_code == 201, r.text
+        assert r.json()["deduped"] is True and r.json()["n_accepted"] == 0
+        assert r.json()["accepted_up_to"] == 2
+        assert client.get("/api/v1/status").json()["total_readings"] == 3
 
     def test_late_nonoverlap_accepted_as_history(self, client):
         """乱序补传但完全不重叠：旧段照常入库作历史，观测时刻保留、接收时刻是新值。"""
@@ -276,7 +325,7 @@ class TestIngestEventsAudit:
                     json=batch(boot_id="B3", seqs=(3, 4), t0=0))     # 相交
         j = client.get("/api/v1/ingest/events").json()
         kinds = [e["kind"] for e in j["events"]]
-        assert kinds == ["seq_regressed", "seq_out_of_order", "deduped"], kinds
+        assert kinds == ["partial_overlap", "seq_out_of_order", "deduped"], kinds
         assert all(e["device_mac"] == MAC for e in j["events"])
         e = j["events"][0]
         assert e["seq_first"] is not None and e["seq_last"] is not None
@@ -307,6 +356,31 @@ class TestCommandNoRevival:
         r = post_result(client, rid, "done")
         assert r.status_code == 409 and r.json()["error"]["code"] == "already_terminal"
         assert get_cmd(client, rid)["state"] == "expired"
+
+    def test_rejected_late_receipt_is_auditable(self, client):
+        """审核意见：控制链路的拒收也要留痕，否则"任一故障可定位"只覆盖一半链路。"""
+        rid = post_cmd(client, op="ping").json()["command"]["request_id"]
+        client.post("/api/v1/commands/%s/cancel" % rid)
+        assert post_result(client, rid, "done").status_code == 409
+        ev = get_cmd(client, rid)["events"]
+        rejected = [e for e in ev if e["actor"] == "rejected"]
+        assert len(rejected) == 1, "拒收必须写进 command_events，不能只在响应里"
+        assert rejected[0]["detail"]["code"] == "already_terminal"
+        assert rejected[0]["from_state"] == rejected[0]["to_state"] == "cancelled", \
+            "留痕是注记，绝不能改动状态"
+
+    def test_expired_never_emitted_without_any_read(self, client, clock):
+        """审核意见：不经过任何读接口，直接推过 TTL 后立刻 claim。
+
+        上一条先调 get_cmd()（读接口内部会 sweep），过期早已结算，于是
+        claim() 里的 sweep() 形同虚设——注释掉它也全过。这里把 claim 作为
+        过期后的**第一个**动作，专门守住"领取前必须结算"这条防线。
+        """
+        rid = post_cmd(client, op="ping").json()["command"]["request_id"]
+        clock.advance(commands.OPS["ping"]["ttl_ms"] + 1)
+        assert do_claim(client).text == "none", "过期指令绝不能被发出去"
+        assert get_cmd(client, rid)["state"] == "expired"
+        assert post_result(client, rid, "done").status_code == 409
 
     def test_timeout_then_late_done_rejected(self, client, clock):
         rid = post_cmd(client, op="ping").json()["command"]["request_id"]
@@ -420,3 +494,33 @@ class TestLateObservationNotRegress:
                        replay=False)
         st = sources.snapshot(conn, MAC, now=now)["gnss"]
         assert st["replay"] is False, "同刻真实观测应优先，不能被回放标记冒充"
+
+    def test_same_obs_time_late_replay_does_not_override_real(self, conn, clock):
+        """审核意见的反向用例：真实先到、同刻回放后到，仍不能被盖掉。
+
+        上一条是"回放先/真实后"，任何"后到优先"的排序都能通过，测不出
+        排序里的 replay ASC。这里反过来，才真正守住那条规则。
+        """
+        now = clock.ms()
+        t_obs = now - 2_000
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="ok", t_obs_ms=t_obs, t_recv_ms=now - 1_000,
+                       replay=False)
+        sources.record(conn, device_mac=MAC, boot_id=BOOT, source="gnss",
+                       state="no_fix", t_obs_ms=t_obs, t_recv_ms=now,
+                       replay=True)
+        st = sources.snapshot(conn, MAC, now=now)["gnss"]
+        assert st["replay"] is False, "后到的回放不得冒充真实观测"
+        assert st["status"] == "success", "状态不得被回放的 no_fix 倒退"
+        assert st["last_obs_ms"] == t_obs
+
+    def test_same_obs_time_across_boots_are_distinct(self, conn, clock):
+        """审核意见：t_obs_ms 按 uptime 计时，重启后同刻观测是两次不同观测。"""
+        now = clock.ms()
+        for boot, state in (("BOOT-A", "ok"), ("BOOT-B", "no_fix")):
+            sources.record(conn, device_mac=MAC, boot_id=boot, source="gnss",
+                           state=state, t_obs_ms=5000, t_recv_ms=now)
+        n = conn.execute(
+            "SELECT COUNT(*) AS n FROM source_events WHERE device_mac=?",
+            (MAC,)).fetchone()["n"]
+        assert n == 2, "去重键不含 boot_id 会把第二条误判成重复丢掉"

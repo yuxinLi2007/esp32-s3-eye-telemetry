@@ -51,19 +51,24 @@ CREATE INDEX IF NOT EXISTS idx_source_events_dev
     ON source_events (device_mac, source, t_obs_ms DESC);
 """
 
-# 第15周：来源事件的去重键。一次观测 = (设备, 来源, 观测时刻, 是否回放)。
+# 第15周：来源事件的去重键。一次观测 = (设备, 启动轮次, 来源, 观测时刻, 是否回放)。
 # 同一观测在网络上重放（应答丢失后的重发 / 重复投递）只记一次，首达者留档。
 # 与批次去重（db.uq_batches_stream）口径一致：都是"同一事件重复到达只产生一次效果"。
+# boot_id 必须参与（第15周联调补强）：t_obs_ms 若按设备启动后的 uptime 计，
+# 重启后同刻观测是**两次不同观测**，不含 boot_id 会把第二条误判成重复丢掉。
 # 注意：这不是"观测去重会把不同观测误伤"——不同观测的 t_obs_ms 不同，
 # 迟到的补传（旧观测时刻）照常入库，去重只拦"一模一样的第二次到达"。
 UNIQUE_EVENT_IDX = (
-    "CREATE UNIQUE INDEX IF NOT EXISTS uq_source_events ON source_events "
-    "(device_mac, source, t_obs_ms, replay)"
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_source_events_v2 ON source_events "
+    "(device_mac, boot_id, source, t_obs_ms, replay)"
 )
 
 
 def ensure_schema(conn):
     conn.executescript(SCHEMA)
+    # 换索引名而不是原地改定义：老库里可能已有旧的不含 boot_id 的 uq_source_events，
+    # CREATE ... IF NOT EXISTS 对同名索引是空操作，旧约束会继续误伤跨 boot 观测。
+    conn.execute("DROP INDEX IF EXISTS uq_source_events")
     # 老库可能存过重复事件（去重引入之前的重发结果）：先按最小 id 保留清理再建索引，
     # 否则 CREATE UNIQUE INDEX 会失败、服务起不来（与 db.ensure_dedup_index 同理）。
     try:
@@ -72,7 +77,7 @@ def ensure_schema(conn):
         conn.execute(
             """DELETE FROM source_events WHERE id NOT IN (
                    SELECT MIN(id) FROM source_events
-                   GROUP BY device_mac, source, t_obs_ms, replay)"""
+                   GROUP BY device_mac, boot_id, source, t_obs_ms, replay)"""
         )
         conn.execute(UNIQUE_EVENT_IDX)
     conn.commit()
@@ -101,7 +106,7 @@ def record(conn, *, device_mac, boot_id, source, state, t_obs_ms, t_recv_ms,
            (device_mac, boot_id, source, state, t_obs_ms, t_recv_ms,
             replay, raw, batch_id)
            VALUES (?,?,?,?,?,?,?,?,?)
-           ON CONFLICT(device_mac, source, t_obs_ms, replay) DO NOTHING""",
+           ON CONFLICT(device_mac, boot_id, source, t_obs_ms, replay) DO NOTHING""",
         (device_mac, boot_id, source, state, int(t_obs_ms), int(t_recv_ms),
          1 if replay else 0,
          json.dumps(raw, ensure_ascii=False) if raw is not None else None,

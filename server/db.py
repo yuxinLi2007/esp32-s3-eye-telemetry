@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS ingest_events (
     stream_key   TEXT    NOT NULL DEFAULT '',
     seq_first    INTEGER,
     seq_last     INTEGER,
-    kind         TEXT    NOT NULL,   -- deduped | seq_regressed | seq_out_of_order
+    kind         TEXT    NOT NULL,   -- deduped | partial_overlap | seq_out_of_order | source_deduped
     detail       TEXT
 );
 
@@ -219,14 +219,54 @@ def find_overlap(conn, device_mac, boot_id, stream_key, seq_first, seq_last):
     """新批次 [seq_first, seq_last] 是否与同一流内已有批次的范围相交。
 
     相交（且不是整段完全相同的重复键）意味着这批数据里有一部分 seq
-    已经在库里存在——重复 / 损坏投递。返回命中的那条旧批次或 None。
+    已经在库里存在——通常是"应答丢失后盲重传旧段 + 新段"的真实形态。
     判定式：旧批次 [f0,l0] 与之相交 ⇔ f0 <= 新l1 且 l0 >= 新f1。
+
+    注意（第15周联调修复）：**不再据此整批拒绝**。设备不知道服务端收到过
+    哪一段，重发必然是旧段+新段的连续区间；409 会把新样本一起丢掉，且
+    固件只在 201 时推进缓冲，于是缓冲只增不减直到旧段被挤出。这里只用于
+    审计定位，真正的去重由 seen_seqs + 增量落库完成。
     """
     return conn.execute(
         """SELECT * FROM batches WHERE device_mac=? AND boot_id=? AND stream_key=?
            AND seq_first <= ? AND seq_last >= ? LIMIT 1""",
         (device_mac, boot_id, stream_key, seq_last, seq_first),
     ).fetchone()
+
+
+def seen_seqs(conn, device_mac, boot_id, stream_key, lo=None, hi=None):
+    """该流内**已经入库**的 seq 集合（按样本行查，不按批次范围猜）。
+
+    第15周联调修复的核心：去重必须看"哪些 seq 真的落过库"，而不是看批次的
+    min/max。批次范围只是投递区间，中间可能丢过样（[0,1,5] 与 [0..5] 的
+    min/max 相同但内容不同）；只看范围会把内容不同的补传误判成重复。
+
+    stream_key 在 batches 上，故 join 回批次表分流；lo/hi 只用于缩小扫描。
+    """
+    sql = ("SELECT DISTINCT r.seq FROM readings r"
+           " JOIN batches b ON b.id = r.batch_id"
+           " WHERE b.device_mac=? AND b.boot_id=? AND b.stream_key=?")
+    args = [device_mac, boot_id, stream_key]
+    if lo is not None:
+        sql += " AND r.seq >= ?"
+        args.append(lo)
+    if hi is not None:
+        sql += " AND r.seq <= ?"
+        args.append(hi)
+    return {row["seq"] for row in conn.execute(sql, args)}
+
+
+def accepted_up_to(conn, device_mac, boot_id, stream_key):
+    """该流已连续收到的最大 seq（从 0 起，遇第一个缺口即停）。
+
+    返回 -1 表示连 seq=0 都没有。供固件将来按"已收到到 N"精确推进缓冲；
+    当前固件按 201 推进，本字段先作为应答里的可观测事实。
+    """
+    seqs = seen_seqs(conn, device_mac, boot_id, stream_key)
+    n = 0
+    while n in seqs:
+        n += 1
+    return n - 1
 
 
 def insert_batch_ex(conn, meta):
@@ -237,8 +277,9 @@ def insert_batch_ex(conn, meta):
         同一流内 seq 范围相同 = 网络重试 / 应答丢失后的重发：不重复入库，
         返回已存在的那条（首达者留档，迟到者不覆盖任何字段）。
       - 并发下的双投有唯一索引兜底（uq_batches_stream），撞了就读回旧行。
-    调用方（app.ingest）负责在调用前做批内乱序与跨批相交守卫——
-    这里只负责"怎么落库"。
+    调用方（app.ingest）负责在调用前做批内乱序守卫，并用 seen_seqs 把
+    meta["readings"] 收敛为"未见过的 seq"——这里只负责"怎么落库"，
+    meta 的 seq_first/seq_last 应当已是实际落库的新段范围。
     """
     stream_key = _stream_key_of(meta)
     mac = meta["device_mac"]

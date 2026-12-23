@@ -203,57 +203,66 @@ def ingest(batch: IngestBatch, request: Request, conn=Depends(get_conn)):
                                         "message": "request_id 不存在：%s" % rid})
     mac = batch.device_mac.strip().upper()
     stream_key = rid or ""
-    # 去重（第15周）：
-    #   同一流（boot_id + request_id）内 seq 范围相同的第二次投递 = 应答丢失后
-    #   的重发。不重复入库，返回首达那条 —— 设备据此知道自己那批已经收过了，
-    #   不产生第二份数据、不给指令重复挂样本。
-    existing = db.find_batch(conn, mac, batch.boot_id, stream_key,
-                             min(seqs), max(seqs))
-    if existing is not None:
+    recv_ms = int(time.time() * 1000)
+    # 去重看"哪些 seq 真的落过库"，不看批次 min/max（第15周联调修复）。
+    # 设备不知道服务端收过哪一段，应答丢失后的盲重传必然是"旧段+新段"连续
+    # 区间；而批次范围相同也不代表内容相同（[0,1,5] 与 [0..5] 的 min/max
+    # 一样但差了三条样本）。只按 seq 集合判定，才能既不重复入库、又不把
+    # 补传里的新样本一起丢掉 —— 后者曾让 seq 永久丢失并卡死固件缓冲。
+    seen = db.seen_seqs(conn, mac, batch.boot_id, stream_key,
+                        min(seqs), max(seqs))
+    fresh = [r.model_dump() for r in batch.readings if r.seq not in seen]
+    skipped = len(seqs) - len(fresh)
+    overlap = db.find_overlap(conn, mac, batch.boot_id, stream_key,
+                              min(seqs), max(seqs))
+
+    # 纯重复投递：整批 seq 都已入库。返回 201 + deduped（固件只在 201 时
+    # 推进缓冲，给 4xx 会让它永久重试旧段），并回首达批次 id / 接收时刻供
+    # 请求关联；来源事件仍按事件级去重照常落库，接收时刻用现场新值。
+    if not fresh:
+        existing = db.find_batch(conn, mac, batch.boot_id, stream_key,
+                                 min(seqs), max(seqs)) or overlap
+        batch_id = existing["id"] if existing is not None else None
         db.record_ingest_event(
             conn, device_mac=mac, boot_id=batch.boot_id, stream_key=stream_key,
             seq_first=min(seqs), seq_last=max(seqs), kind="deduped",
-            detail="重复投递：已入库 batch_id=%d（首达 t_server_recv_ms=%d）"
-                   % (existing["id"], existing["t_server_recv_ms"]))
-        # 批次去重 ≠ 观测丢弃：批次里携带的来源事件照常按事件级去重落库。
-        n_carried, n_inserted = _record_sources(
-            conn, batch, {"device_mac": mac, "request_id": rid,
-                          "seq_first": existing["seq_first"],
-                          "seq_last": existing["seq_last"],
-                          "t_server_recv_ms": existing["t_server_recv_ms"]},
-            existing["id"])
+            detail="重复投递：%d 个 seq 均已入库%s；不重复落库，"
+                   "返回 201 让设备推进缓冲"
+                   % (len(seqs),
+                      "（首达 batch_id=%d，t_server_recv_ms=%d）"
+                      % (batch_id, existing["t_server_recv_ms"])
+                      if existing is not None else ""))
+        # 批次去重 ≠ 观测丢弃：来源事件照常按事件级去重落库；接收时刻取
+        # 本次真实到达时刻，不沿用首达批次的旧值（否则重传观测的年龄是假的）。
+        dup_meta = {"device_mac": mac, "request_id": rid,
+                    "seq_first": min(seqs), "seq_last": max(seqs),
+                    "t_server_recv_ms": recv_ms}
+        n_carried, n_inserted = _record_sources(conn, batch, dup_meta, batch_id)
         return JSONResponse(
             status_code=201,
             content={
                 "ok": True,
                 "deduped": True,
-                "batch_id": existing["id"],
+                "partial": False,
+                "batch_id": batch_id,
                 "request_id": rid,
-                "n_readings": existing["n_readings"],
+                "n_readings": existing["n_readings"] if existing is not None else len(seqs),
+                "n_accepted": 0,
+                "n_skipped": skipped,
                 "n_sources": n_carried,
                 "n_sources_inserted": n_inserted,
-                "dropped_since_last": existing["dropped_since_last"],
-                "original_t_server_recv_ms": existing["t_server_recv_ms"],
-                "server_time_ms": int(time.time() * 1000),
+                "dropped_since_last": (existing["dropped_since_last"]
+                                       if existing is not None else batch.dropped_since_last),
+                "original_t_server_recv_ms": (existing["t_server_recv_ms"]
+                                              if existing is not None else None),
+                "accepted_up_to": db.accepted_up_to(conn, mac, batch.boot_id, stream_key),
+                "server_time_ms": recv_ms,
             },
             headers={"X-Deduped": "1"},
         )
-    # 跨批相交守卫（第15周）：新批次与同一流内已有批次 seq 范围相交，但又不是
-    # 整段相同（上面已去重）= 部分重复 / 损坏投递。同一 seq 不能出现两次，
-    # 拒绝并留痕，绝不"悄悄收下重复的那几段"。
-    overlap = db.find_overlap(conn, mac, batch.boot_id, stream_key,
-                              min(seqs), max(seqs))
-    if overlap is not None:
-        detail = ("新批次 seq %d..%d 与已入库 batch_id=%d（%d..%d）相交，"
-                  "同一流内 seq 不能重复出现；拒绝并请设备勿重发旧段"
-                  % (min(seqs), max(seqs), overlap["id"],
-                     overlap["seq_first"], overlap["seq_last"]))
-        db.record_ingest_event(
-            conn, device_mac=mac, boot_id=batch.boot_id, stream_key=stream_key,
-            seq_first=min(seqs), seq_last=max(seqs), kind="seq_regressed",
-            detail=detail)
-        raise HTTPException(status_code=409,
-                            detail={"code": "seq_regressed", "message": detail})
+
+    # 增量落库：只落库未见过的 seq，批次范围按"实际新增的段"记，
+    # 不与已有批次范围相交而撞唯一索引。相同 seq 绝不出现第二次。
     meta = {
         "request_id": rid,
         "device_mac": mac,
@@ -263,13 +272,24 @@ def ingest(batch: IngestBatch, request: Request, conn=Depends(get_conn)):
         "ntp_synced": batch.ntp_synced,
         "ntp_sync_age_s": batch.ntp_sync_age_s,
         "t_device_ntp_ms": batch.t_device_ntp_ms,
-        "t_server_recv_ms": int(time.time() * 1000),
+        "t_server_recv_ms": recv_ms,
         "source_ip": request.client.host if request.client else None,
         "source_ua": request.headers.get("user-agent"),
-        "seq_first": min(seqs),
-        "seq_last": max(seqs),
-        "readings": [r.model_dump() for r in batch.readings],
+        "seq_first": min(r["seq"] for r in fresh),
+        "seq_last": max(r["seq"] for r in fresh),
+        "readings": fresh,
     }
+    partial = skipped > 0 or overlap is not None
+    if partial:
+        db.record_ingest_event(
+            conn, device_mac=mac, boot_id=batch.boot_id, stream_key=stream_key,
+            seq_first=min(seqs), seq_last=max(seqs), kind="partial_overlap",
+            detail=("增量补录：投递 %d 条，跳过已入库 %d 条%s，新入库 %d 条"
+                    "（seq %d..%d）；旧段不重复落库、新段不丢"
+                    % (len(seqs), skipped,
+                       "；与已入库 batch_id=%d 范围相交" % overlap["id"]
+                       if overlap is not None else "",
+                       len(fresh), meta["seq_first"], meta["seq_last"])))
     result = db.insert_batch_ex(conn, meta)
     batch_id = result["batch_id"]
     if result["deduped"]:
@@ -283,21 +303,20 @@ def ingest(batch: IngestBatch, request: Request, conn=Depends(get_conn)):
         return JSONResponse(
             status_code=201,
             content={
-                "ok": True,
-                "deduped": True,
-                "batch_id": batch_id,
-                "request_id": rid,
+                "ok": True, "deduped": True, "partial": False,
+                "batch_id": batch_id, "request_id": rid,
                 "n_readings": result["row"]["n_readings"],
-                "n_sources": n_carried,
-                "n_sources_inserted": n_inserted,
+                "n_accepted": 0, "n_skipped": len(seqs),
+                "n_sources": n_carried, "n_sources_inserted": n_inserted,
                 "dropped_since_last": result["row"]["dropped_since_last"],
                 "original_t_server_recv_ms": result["row"]["t_server_recv_ms"],
-                "server_time_ms": int(time.time() * 1000),
+                "accepted_up_to": db.accepted_up_to(conn, mac, batch.boot_id, stream_key),
+                "server_time_ms": recv_ms,
             },
             headers={"X-Deduped": "1"},
         )
     if rid:
-        commands.link_samples(conn, rid, batch_id, len(meta["readings"]))
+        commands.link_samples(conn, rid, batch_id, len(fresh))
     # 第10周：各来源事件（定位/网络）随批次落地，观测时刻与接收时刻分开保存；
     # 第15周：事件级去重，同一观测重放不重复记录。缺失的源不在这里补任何东西
     # ——状态页会如实显示"未尝试"。
@@ -305,14 +324,18 @@ def ingest(batch: IngestBatch, request: Request, conn=Depends(get_conn)):
     return {
         "ok": True,
         "deduped": False,
+        "partial": partial,
         "batch_id": batch_id,
         "request_id": rid,
-        "n_readings": len(meta["readings"]),
+        "n_readings": len(fresh),
+        "n_accepted": len(fresh),
+        "n_skipped": skipped,
         "n_sources": n_carried,
         "n_sources_inserted": n_inserted,
         "dropped_since_last": meta["dropped_since_last"],
         "t_server_recv_ms": meta["t_server_recv_ms"],
-        "server_time_ms": int(time.time() * 1000),
+        "accepted_up_to": db.accepted_up_to(conn, mac, batch.boot_id, stream_key),
+        "server_time_ms": recv_ms,
     }
 
 

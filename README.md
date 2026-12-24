@@ -128,6 +128,7 @@ esp32-s3-eye-telemetry/
     ├── test_ingest.py               27 项测试（第1周）
     ├── test_commands.py             80 项测试（第2周）
     ├── test_week15_duplicates.py    26 项测试（第15周：去重/乱序/过期/取消/补传/增量落库/迟到不倒退）
+    ├── test_week16_experience.py     4 项测试（第16周：忙态状态理解提示 / 重复重拍不堆积）
     ├── requirements.txt
     ├── static/
     │   ├── index.html               主界面：图表、指标卡、采集开关、指令面板骨架
@@ -138,6 +139,7 @@ esp32-s3-eye-telemetry/
     │   ├── fault_inject.py          故障注入：主动制造失败以验证"失败可见"
     │   ├── command_sim.py           假设备模拟器 + 故障注入，打真实 HTTP（162 断言）
     │   ├── demo_week15.py           第15周：重复/乱序/超时/服务不可用联调（40 项，自举隔离服务端）
+    │   ├── task_test_week16.py      第16周：第二轮任务测试执行器（11 任务卡，逐同伴原始记录）
     │   ├── seed_ui.py               为 ui_check 预置确定性演示数据（丢样/重启/停止/未同步）
     │   └── ui_check.mjs             DOM 打桩跑界面脚本，断言报警判定与前端防抖
     ├── .env.example                 配置模板 → 复制成 .env
@@ -744,6 +746,59 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
 - **验收**：`python -m pytest test_week15_duplicates.py -q`（26 项）；全量 `297 passed` 无回归；
   `node --check static/*.js` 全部通过（已作为提交前检查执行；CI 合入因凭据权限受阻，见联调记录 §9.5）。
 
+### 用任务与运行数据检验体验（第16周）
+
+**本周问题**：功能可以演示以后，如何证明用户看得懂、操作得了、出错后能恢复？
+做法是**把演示换成任务卡 + 同伴观察记录**，指标只取客观任务结果，满意评价不作证据。
+
+- **稳定测试构建**（三课共用）：`week16-stable @ 2d9d06ef`，同一服务端代码路径、
+  同一批合成画面字节（回放 `replay-rule-1`，非真实推理）、`claim` 模拟 ESP32-S3；
+  **每个任务一个独立隔离实例**（独立 DB / 快照目录 / 端口），执行器哈希写入原始记录。
+  冻结表与指标口径见 [`server/docs/week16-test-design.md`](server/docs/week16-test-design.md)。
+- **第二轮任务测试**：3 位自愿成年同伴（同班智能体交叉测试，按备用路径执行）、
+  每人 11 项任务 = 33 次观察；任务卡 T1–T5 与第 9 周 S1–S4 同类，
+  T6 状态理解、T7A–D 误触发、T8 恢复为第二轮新增。
+  执行器 `python tools/task_test_week16.py --peer P1 --port-base 8100`，
+  逐动作原始记录 `server/docs/week16-raw/P{1,2,3}.json` + 同伴观察记录
+  `P{1,2,3}-observation.md`（含独立作答的状态理解两题、等待、误解、满意度附注）。
+- **指标计算**（详见 [`server/docs/week16-analysis.md`](server/docs/week16-analysis.md)）：
+
+  | 指标 | 结果 |
+  |---|---|
+  | 任务完成率 | 27/33 = 81.8%（core 与第9周同类子集 15/15 = 100%） |
+  | 状态理解正确率（同伴侧） | 6/6；但系统侧 T6 探针 0/3 失败，见下方辨析 |
+  | 误触发率 | 3/12 = 25%（全部为 T7C 重复"重拍"堆积） |
+  | 恢复成功率 | 3/3，每人 2 次恢复尝试 |
+  | 等待 | 任务耗时 21–378 ms（中位 238），最慢单步 61 ms |
+  | 失败尝试 / 误解 | 12 条失败尝试原样保留；14 处误解记录 |
+
+  **辨析**：状态理解 100% 测的是**熟悉系统的同伴**能否推断系统在等什么；
+  三人 Q2 原话都写"只能靠'请稍候'猜下一步"，而系统侧 T6 的
+  `told_unusable=false`、`recoverable_hint=false`、`success=0/3` —— 是同伴靠经验
+  补上了系统没说的信息，**不能**据此说"用户看得懂"。
+- **少量优先修复项**（3/3 同伴都任务失败的两项，均经变异测试证明用例有效）：
+  - `assistant.status_answer`：忙态且画面确实不可用时补"为什么不询问 + 下一步
+    （等/取消/重拍）"；`no_inference` 不补话，不凭空断言画面不可用；
+  - `assistant.recapture_answer`：同设备已有未终结指令时不再下发第二条"重拍"，
+    改为明确告知当前指令与恢复动作，消除指令堆积。
+  - 回归 `test_week16_experience.py`（4 项）；全量 **301 passed**；
+    修复后同法补验 `server/docs/week16-postfix/POSTFIX.json`（**不计入同伴样本**）
+    10/11：T6 转成功、T7C `commands_after` 2→1。补验仍有 1 项判为失败，
+    原因是冻结判据把设备串行排队（`claim` 领最早 pending）也算成"被卡住"，
+    已如实写入分析文档 §6 的判据局限，未回头改执行器破坏可比性。
+- **用同一测试方法验证迁移模块**：第 9 周确定的
+  "按需环境快照 + 主动重拍询问"闭环，用同一执行器 `--module recapture-loop`
+  跑 T1–T4，`week16-raw/MIG.json` **4/4 成功**；真机适配仍未做，不冒充已上板。
+- **问题—证据—修改建议对应表**（模型 / 端侧 / 交互分类）、两轮对照、
+  交叉复核与同伴会话中断记录、剩余问题与补验安排，均在 `week16-analysis.md`。
+- **当堂验证与边界**：保留失败尝试及样本数；满意度 3/3/3 只作附注、
+  不进入任何指标；n=3 属形成性测试、有专家偏差，
+  **不将同伴结论外推至儿童或老人群体**，不写成"用户测试"。
+  合成字节画面、不采集真实行踪/面孔，不做健康判断；**不补造参与者或数据**。
+- **验收**：`python -m pytest -q`（301 passed）；
+  `python tools/task_test_week16.py --peer <id>`（任务失败也算证据，退出码 0）；
+  `python tools/demo_week9.py --origin http://127.0.0.1:8001`（首轮基线 18/18 未回归）。
+
 ### 数据契约
 
 #### `POST /api/v1/ingest` → 201，请求头 `X-Ingest-Token`
@@ -826,12 +881,13 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
 
 ```bash
 cd server
-python -m pytest -q                       # 全量 297 项（含第12/13周补齐与第15周：test_week12_extra / test_week13_local / test_week15_duplicates）
+python -m pytest -q                       # 全量 301 项（含第12/13周补齐、第15周 26 项、第16周 4 项）
 for f in static/*.js; do node --check "$f"; done   # 静态脚本语法守卫
 node tools/ui_check.mjs                   # 对着真实服务端跑界面脚本（只覆盖内联脚本 + commands.js）
 node tools/ui_check.mjs --origin http://127.0.0.1:8001
 python tools/command_sim.py --url http://127.0.0.1:8002   # 端到端 162 项断言
 python tools/demo_week15.py               # 第15周：重复/乱序/超时/服务不可用 40 项联调断言
+python tools/task_test_week16.py --peer POSTFIX --port-base 8500   # 第16周：11 项任务卡的第二轮同法复跑
 ```
 
 指令通道是"服务端 / 设备 / 网页"三方异步交互，`TestClient` 那种串行假客户端盖不住时序问题

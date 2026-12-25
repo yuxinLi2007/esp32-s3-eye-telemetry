@@ -205,7 +205,11 @@ const $ = id => document.getElementById(id);
 const API = (() => {
   const q = new URLSearchParams(location.search).get('api');
   if (q) { try { localStorage.setItem('api_base', q); } catch (e) {} }
-  if (location.protocol !== 'file:') return '';
+  if (location.protocol !== 'file:') {
+    // 部署在 /groups/<账号>/ 子路径下：接口必须相对当前页面，而不是站点根
+    return q ? q.replace(/\/+$/, '')
+             : new URL('.', location.href).pathname.replace(/\/+$/, '');
+  }
   let saved = q || null;
   if (!saved) { try { saved = localStorage.getItem('api_base'); } catch (e) {} }
   return (saved || 'http://127.0.0.1:8000').replace(/\/+$/, '');

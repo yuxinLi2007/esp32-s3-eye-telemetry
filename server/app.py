@@ -141,11 +141,52 @@ def require_ingest_token(request: Request):
         raise HTTPException(status_code=401, detail="X-Ingest-Token 缺失或不正确")
 
 
+def _record_sources(conn, batch, meta, batch_id):
+    """第10周来源事件落地 + 第15周事件级去重。
+
+    批次可以因重复投递被去重（readings 不重复入库），但来源事件是独立的
+    "观测"：同一次观测重复到达只记一次（sources.record 幂等），迟到的
+    不同观测照样落库作历史。返回 (携带数, 新入库数)。
+    """
+    n_carried = n_inserted = 0
+    for se in batch.sources or []:
+        n_carried += 1
+        _, ok = sources.record(
+            conn, device_mac=meta["device_mac"], boot_id=batch.boot_id,
+            source=se.source, state=se.state, t_obs_ms=se.t_obs_ms,
+            t_recv_ms=meta["t_server_recv_ms"], raw=se.raw,
+            replay=se.replay, batch_id=batch_id)
+        if ok:
+            n_inserted += 1
+        else:
+            db.record_ingest_event(
+                conn, device_mac=meta["device_mac"], boot_id=batch.boot_id,
+                stream_key=meta.get("request_id") or "",
+                seq_first=meta["seq_first"], seq_last=meta["seq_last"],
+                kind="source_deduped",
+                detail="来源事件重复到达已跳过（source=%s state=%s t_obs_ms=%d）"
+                       % (se.source, se.state, se.t_obs_ms))
+    return n_carried, n_inserted
+
+
 @app.post(
     "/api/v1/ingest", status_code=201, dependencies=[Depends(require_ingest_token)]
 )
 def ingest(batch: IngestBatch, request: Request, conn=Depends(get_conn)):
     seqs = [r.seq for r in batch.readings]
+    # 批内乱序守卫（第15周）：一个 HTTP body 里的样本 seq 必须严格递增。
+    # seq 乱掉意味着重放 / 损坏投递，接受它会污染第1周的缺口判定
+    # （库里同一 seq 出现两次，却报告不出任何异常）。直接拒绝并留痕。
+    for a, b in zip(seqs, seqs[1:]):
+        if b <= a:
+            detail = "批内 seq 乱序/重复：%s（重放或损坏投递）" % (seqs,)
+            db.record_ingest_event(
+                conn, device_mac=batch.device_mac.strip().upper(),
+                boot_id=batch.boot_id, seq_first=min(seqs), seq_last=max(seqs),
+                kind="seq_out_of_order", detail=detail)
+            raise HTTPException(status_code=400,
+                                detail={"code": "seq_out_of_order",
+                                        "message": detail})
     # seq 范围由服务端从读数推导，不采信客户端上报的 seq_first/seq_last。
     # 这样即使传输途中批次被截断，缺口也会在下一次查询时真实暴露出来。
     rid = batch.request_id
@@ -160,45 +201,157 @@ def ingest(batch: IngestBatch, request: Request, conn=Depends(get_conn)):
             raise HTTPException(status_code=400,
                                 detail={"code": "unknown_request_id",
                                         "message": "request_id 不存在：%s" % rid})
+    mac = batch.device_mac.strip().upper()
+    stream_key = rid or ""
+    recv_ms = int(time.time() * 1000)
+    # 去重看"哪些 seq 真的落过库"，不看批次 min/max（第15周联调修复）。
+    # 设备不知道服务端收过哪一段，应答丢失后的盲重传必然是"旧段+新段"连续
+    # 区间；而批次范围相同也不代表内容相同（[0,1,5] 与 [0..5] 的 min/max
+    # 一样但差了三条样本）。只按 seq 集合判定，才能既不重复入库、又不把
+    # 补传里的新样本一起丢掉 —— 后者曾让 seq 永久丢失并卡死固件缓冲。
+    seen = db.seen_seqs(conn, mac, batch.boot_id, stream_key,
+                        min(seqs), max(seqs))
+    fresh = [r.model_dump() for r in batch.readings if r.seq not in seen]
+    skipped = len(seqs) - len(fresh)
+    overlap = db.find_overlap(conn, mac, batch.boot_id, stream_key,
+                              min(seqs), max(seqs))
+
+    # 纯重复投递：整批 seq 都已入库。返回 201 + deduped（固件只在 201 时
+    # 推进缓冲，给 4xx 会让它永久重试旧段），并回首达批次 id / 接收时刻供
+    # 请求关联；来源事件仍按事件级去重照常落库，接收时刻用现场新值。
+    if not fresh:
+        existing = db.find_batch(conn, mac, batch.boot_id, stream_key,
+                                 min(seqs), max(seqs)) or overlap
+        batch_id = existing["id"] if existing is not None else None
+        db.record_ingest_event(
+            conn, device_mac=mac, boot_id=batch.boot_id, stream_key=stream_key,
+            seq_first=min(seqs), seq_last=max(seqs), kind="deduped",
+            detail="重复投递：%d 个 seq 均已入库%s；不重复落库，"
+                   "返回 201 让设备推进缓冲"
+                   % (len(seqs),
+                      "（首达 batch_id=%d，t_server_recv_ms=%d）"
+                      % (batch_id, existing["t_server_recv_ms"])
+                      if existing is not None else ""))
+        # 批次去重 ≠ 观测丢弃：来源事件照常按事件级去重落库；接收时刻取
+        # 本次真实到达时刻，不沿用首达批次的旧值（否则重传观测的年龄是假的）。
+        dup_meta = {"device_mac": mac, "request_id": rid,
+                    "seq_first": min(seqs), "seq_last": max(seqs),
+                    "t_server_recv_ms": recv_ms}
+        n_carried, n_inserted = _record_sources(conn, batch, dup_meta, batch_id)
+        return JSONResponse(
+            status_code=201,
+            content={
+                "ok": True,
+                "deduped": True,
+                "partial": False,
+                "batch_id": batch_id,
+                "request_id": rid,
+                "n_readings": existing["n_readings"] if existing is not None else len(seqs),
+                "n_accepted": 0,
+                "n_skipped": skipped,
+                "n_sources": n_carried,
+                "n_sources_inserted": n_inserted,
+                "dropped_since_last": (existing["dropped_since_last"]
+                                       if existing is not None else batch.dropped_since_last),
+                "original_t_server_recv_ms": (existing["t_server_recv_ms"]
+                                              if existing is not None else None),
+                "accepted_up_to": db.accepted_up_to(conn, mac, batch.boot_id, stream_key),
+                "server_time_ms": recv_ms,
+            },
+            headers={"X-Deduped": "1"},
+        )
+
+    # 增量落库：只落库未见过的 seq，批次范围按"实际新增的段"记，
+    # 不与已有批次范围相交而撞唯一索引。相同 seq 绝不出现第二次。
     meta = {
         "request_id": rid,
-        "device_mac": batch.device_mac.strip().upper(),
+        "device_mac": mac,
         "boot_id": batch.boot_id,
         "fw_version": batch.fw_version,
         "dropped_since_last": batch.dropped_since_last,
         "ntp_synced": batch.ntp_synced,
         "ntp_sync_age_s": batch.ntp_sync_age_s,
         "t_device_ntp_ms": batch.t_device_ntp_ms,
-        "t_server_recv_ms": int(time.time() * 1000),
+        "t_server_recv_ms": recv_ms,
         "source_ip": request.client.host if request.client else None,
         "source_ua": request.headers.get("user-agent"),
-        "seq_first": min(seqs),
-        "seq_last": max(seqs),
-        "readings": [r.model_dump() for r in batch.readings],
+        "seq_first": min(r["seq"] for r in fresh),
+        "seq_last": max(r["seq"] for r in fresh),
+        "readings": fresh,
     }
-    batch_id = db.insert_batch(conn, meta)
+    partial = skipped > 0 or overlap is not None
+    if partial:
+        db.record_ingest_event(
+            conn, device_mac=mac, boot_id=batch.boot_id, stream_key=stream_key,
+            seq_first=min(seqs), seq_last=max(seqs), kind="partial_overlap",
+            detail=("增量补录：投递 %d 条，跳过已入库 %d 条%s，新入库 %d 条"
+                    "（seq %d..%d）；旧段不重复落库、新段不丢"
+                    % (len(seqs), skipped,
+                       "；与已入库 batch_id=%d 范围相交" % overlap["id"]
+                       if overlap is not None else "",
+                       len(fresh), meta["seq_first"], meta["seq_last"])))
+    result = db.insert_batch_ex(conn, meta)
+    batch_id = result["batch_id"]
+    if result["deduped"]:
+        # 并发双投被唯一索引兜住：和上面同一条去重返回路径。
+        db.record_ingest_event(
+            conn, device_mac=mac, boot_id=batch.boot_id, stream_key=stream_key,
+            seq_first=meta["seq_first"], seq_last=meta["seq_last"],
+            kind="deduped",
+            detail="并发重复投递：已入库 batch_id=%d" % batch_id)
+        n_carried, n_inserted = _record_sources(conn, batch, meta, batch_id)
+        return JSONResponse(
+            status_code=201,
+            content={
+                "ok": True, "deduped": True, "partial": False,
+                "batch_id": batch_id, "request_id": rid,
+                "n_readings": result["row"]["n_readings"],
+                "n_accepted": 0, "n_skipped": len(seqs),
+                "n_sources": n_carried, "n_sources_inserted": n_inserted,
+                "dropped_since_last": result["row"]["dropped_since_last"],
+                "original_t_server_recv_ms": result["row"]["t_server_recv_ms"],
+                "accepted_up_to": db.accepted_up_to(conn, mac, batch.boot_id, stream_key),
+                "server_time_ms": recv_ms,
+            },
+            headers={"X-Deduped": "1"},
+        )
     if rid:
-        commands.link_samples(conn, rid, batch_id, len(meta["readings"]))
-    # 第10周：各来源事件（定位/网络）随批次落地，观测时刻与接收时刻分开保存。
-    # 缺失的源不在这里补任何东西——状态页会如实显示"未尝试"。
-    t_recv = meta["t_server_recv_ms"]
-    n_sources = 0
-    for se in batch.sources or []:
-        sources.record(conn, device_mac=meta["device_mac"], boot_id=batch.boot_id,
-                       source=se.source, state=se.state, t_obs_ms=se.t_obs_ms,
-                       t_recv_ms=t_recv, raw=se.raw, replay=se.replay,
-                       batch_id=batch_id)
-        n_sources += 1
+        commands.link_samples(conn, rid, batch_id, len(fresh))
+    # 第10周：各来源事件（定位/网络）随批次落地，观测时刻与接收时刻分开保存；
+    # 第15周：事件级去重，同一观测重放不重复记录。缺失的源不在这里补任何东西
+    # ——状态页会如实显示"未尝试"。
+    n_carried, n_inserted = _record_sources(conn, batch, meta, batch_id)
     return {
         "ok": True,
+        "deduped": False,
+        "partial": partial,
         "batch_id": batch_id,
         "request_id": rid,
-        "n_readings": len(meta["readings"]),
-        "n_sources": n_sources,
+        "n_readings": len(fresh),
+        "n_accepted": len(fresh),
+        "n_skipped": skipped,
+        "n_sources": n_carried,
+        "n_sources_inserted": n_inserted,
         "dropped_since_last": meta["dropped_since_last"],
         "t_server_recv_ms": meta["t_server_recv_ms"],
-        "server_time_ms": int(time.time() * 1000),
+        "accepted_up_to": db.accepted_up_to(conn, mac, batch.boot_id, stream_key),
+        "server_time_ms": recv_ms,
     }
+
+
+@app.get("/api/v1/ingest/events")
+def ingest_events(limit: int = Query(default=50, ge=1, le=200),
+                  conn=Depends(get_conn)):
+    """第15周：入库链路的去重 / 拒绝事件审计（只读匿名）。
+
+    被去重拦截的重复投递、被乱序/重叠守卫拒绝的批次都在这里留痕——
+    "失败必须可见"，而且每条都带 device_mac / boot_id / seq 范围 / 中文原因，
+    任何一次拦截都能定位到是入库链路的哪个环节、对着哪段数据。
+    """
+    rows = db.list_ingest_events(conn, limit=limit)
+    return {"ok": True, "count": len(rows),
+            "server_time_ms": int(time.time() * 1000),
+            "events": rows}
 
 
 # ------------------------------------------------------------ 第10周：多源独立状态

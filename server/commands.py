@@ -16,6 +16,7 @@
 """
 
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -107,6 +108,20 @@ OPS = {
                 "done 回执前必须先传图；图像记录带采集时刻（服务端接收时刻为权威）",
     },
 }
+
+# 第15周：命令有效期的联调旋钮（环境变量，默认 None = 各操作自带 ttl_ms）。
+# 联调/异常序列测试要把"过期后不复活"做成确定性的短时序（比如 ttl=2 秒），
+# 不能等真实 30 秒；运营上也可能想要统一调短/调长领取窗口。
+# 注意：这个覆盖只影响"领取有效期"，不影响执行超时（timeout_ms）。
+_ttl_override = os.environ.get("COMMAND_TTL_MS")
+if _ttl_override:
+    try:
+        _ttl_int = int(_ttl_override)
+    except ValueError:
+        _ttl_int = 0
+    if _ttl_int > 0:
+        for _spec in OPS.values():
+            _spec["ttl_ms"] = _ttl_int
 
 # 下发速率限制：同一台设备同时在飞的指令数上限。
 # 没有它，一次连点就能排下几百条指令，板子会按队列老老实实执行几分钟，
@@ -365,6 +380,22 @@ def _event(conn, request_id, src, dst, actor, detail, t):
             json.dumps(detail, ensure_ascii=False) if detail else None,
         ),
     )
+
+
+def _reject(conn, row, code, message, now, status=409, attempted=None):
+    """拒收回执也要留痕（第15周联调）。
+
+    入库链路的拦截写 ingest_events，控制链路的拦截以前只出现在 HTTP 响应里，
+    事后无法反查"这台设备重发过几条被拒的 done"——当堂验证③的"任一故障能
+    定位到具体环节"就只覆盖了一半链路。这里写一条 from_state == to_state、
+    actor='rejected' 的注记：状态一点不变，但拒绝本身变成可查的事实。
+    """
+    if row is not None:
+        _event(conn, row["request_id"], row["state"], row["state"], "rejected",
+               {"code": code, "message": message,
+                "attempted_state": attempted}, now)
+        conn.commit()
+    raise CommandError(message, code, status)
 
 
 def _move(conn, row, dst, actor, t, detail=None, **fields):
@@ -816,23 +847,19 @@ def apply_result(conn, request_id, *, state, boot_id, device_mac=None, progress=
         # 终态不可改。板子重启后补发的旧回执、超时之后姗姗来迟的成功，
         # 都只能被拒绝并如实告诉对方原因——覆盖掉的话，
         # 界面上刚刚显示过的"超时"就会凭空变成"成功"。
-        raise CommandError(
-            "指令已是终态 %s（%s），拒收 %s 回执"
-            % (row["state"], STATE_TEXT.get(row["state"]), dst),
-            "already_terminal",
-            409,
-        )
+        _reject(conn, row, "already_terminal",
+                "指令已是终态 %s（%s），拒收 %s 回执"
+                % (row["state"], STATE_TEXT.get(row["state"]), dst),
+                now, 409, attempted=dst)
     if boot_id and row["claimed_boot_id"] and boot_id != row["claimed_boot_id"]:
-        raise CommandError(
-            "boot_id 不匹配：指令由 %s 领取，回执来自 %s（设备重启过？）"
-            % (row["claimed_boot_id"], boot_id),
-            "boot_mismatch",
-            409,
-        )
+        _reject(conn, row, "boot_mismatch",
+                "boot_id 不匹配：指令由 %s 领取，回执来自 %s（设备重启过？）"
+                % (row["claimed_boot_id"], boot_id),
+                now, 409, attempted=dst)
     if device_mac and device_mac.strip().upper() != row["device_mac"]:
-        raise CommandError("device_mac 与指令不符", "mac_mismatch", 409)
+        _reject(conn, row, "mac_mismatch", "device_mac 与指令不符", now, 409)
     if row["state"] == PENDING:
-        raise CommandError("指令尚未被领取，不能直接回执", "not_claimed", 409)
+        _reject(conn, row, "not_claimed", "指令尚未被领取，不能直接回执", now, 409)
 
     fields = {}
     detail = {}
@@ -843,10 +870,9 @@ def apply_result(conn, request_id, *, state, boot_id, device_mac=None, progress=
             raise CommandError("progress 必须在 0~100，收到 %d" % progress, "bad_progress")
         if row["progress"] is not None and progress < row["progress"]:
             # 进度回退意味着回执乱序或设备在重放旧数据，两者都必须暴露
-            raise CommandError(
-                "progress 回退：%s -> %d" % (row["progress"], progress), "progress_regressed",
-                409,
-            )
+            _reject(conn, row, "progress_regressed",
+                    "progress 回退：%s -> %d" % (row["progress"], progress),
+                    now, 409, attempted=dst)
         fields["progress"] = progress
         detail["progress"] = progress
     if dst == DONE:

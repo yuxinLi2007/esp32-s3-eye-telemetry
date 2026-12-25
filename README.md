@@ -791,6 +791,13 @@ LLM_API_KEY / LLM_MODEL` 配置）只服务意图解析，解析失败/超时/�
   跑 T1–T4，`week16-raw/MIG.json` **4/4 成功**；真机适配仍未做，不冒充已上板。
 - **问题—证据—修改建议对应表**（模型 / 端侧 / 交互分类）、两轮对照、
   交叉复核与同伴会话中断记录、剩余问题与补验安排，均在 `week16-analysis.md`。
+- **备用路径交叉复核完成度：2/3**。原计划 P1→P2、P2→P3、P3→P1 三轮，
+  实际完成 P1→P2、P3→P1；P2→P3 因 P2 会话被网络 502 中断未完成，
+  `P2-observation.md` §4 的"待补写"原样保留为中断痕迹。后按 §10 补验安排
+  由同班同伴 **P4** 另做一次 P3 记录的交叉复核
+  （`week16-raw/P4-P3-crosscheck.md`，真实时刻 2026-12-25 09:00:45+08），
+  补足"三份原始记录都被同伴核过"，但**不冒充 P2 的署名复核**：
+  严格按 P2→P3 计仍是 2/3 完成，P4 复核不计入 n=3 同伴任务样本、不是第 4 位参与者。
 - **当堂验证与边界**：保留失败尝试及样本数；满意度 3/3/3 只作附注、
   不进入任何指标；n=3 属形成性测试、有专家偏差，
   **不将同伴结论外推至儿童或老人群体**，不写成"用户测试"。
@@ -887,7 +894,8 @@ node tools/ui_check.mjs                   # 对着真实服务端跑界面脚本
 node tools/ui_check.mjs --origin http://127.0.0.1:8001
 python tools/command_sim.py --url http://127.0.0.1:8002   # 端到端 162 项断言
 python tools/demo_week15.py               # 第15周：重复/乱序/超时/服务不可用 40 项联调断言
-python tools/task_test_week16.py --peer POSTFIX --port-base 8500   # 第16周：11 项任务卡的第二轮同法复跑
+python tools/task_test_week16.py --peer POSTFIX --port-base 8500 --out docs/week16-postfix   # 第16周补验复跑（写入 week16-postfix/POSTFIX.json）
+python tools/task_test_week16.py --peer MIG --module recapture-loop --port-base 8400 --out docs/week16-raw   # 迁移模块同法验证（MIG.json）
 ```
 
 指令通道是"服务端 / 设备 / 网页"三方异步交互，`TestClient` 那种串行假客户端盖不住时序问题

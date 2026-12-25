@@ -531,6 +531,24 @@ def recapture_answer(conn, text, intent):
     if not mac:
         return {"intent": intent, "answer": "还没有可重拍的画面。",
                 "command": None, "error_code": None}
+    # 第16周第二轮任务测试的优先修复（交互层·误触发与恢复）：
+    # 设备"一次只干一件事"，同设备上已有未终结指令时再下发一条只会堆积排队。
+    # 同伴 T7C 连说两次"重拍"→ commands 1→2，后续"拍张照"被旧指令占位。
+    # 这里改为明确告知当前在跑哪条、怎么恢复，不再重复下发第二条。
+    live = conn.execute(
+        "SELECT * FROM commands WHERE device_mac=? AND op IN ('capture','image')"
+        " AND state IN ('pending','claimed','running')"
+        " ORDER BY t_created_ms ASC, rowid ASC LIMIT 1", (mac,)
+    ).fetchone()
+    if live is not None:
+        lc = commands.to_dict(live, now=commands.now_ms())
+        return {
+            "intent": intent,
+            "answer": ("当前已有指令 %s 在进行中（%s），没有重复下发第二条重拍指令；"
+                       "先等它完成，或说“取消”停掉它再重拍。"
+                       % (lc["request_id"], lc["state_text"])),
+            "command": None, "error_code": "task_busy",
+        }
     token = "ast-" + secrets.token_hex(8)
     try:
         row, deduped = commands.create(conn, device_mac=mac, op="image",
@@ -688,7 +706,26 @@ def status_answer(conn):
         return "%s指令 %s 仍在等待设备领取。" % (kind, rid)
     if st in ("claimed", "running"):
         pct = c["progress"] if c["progress"] is not None else "—"
-        return "设备正在执行%s（进度 %s%%）。" % ("图像采集" if is_img else "采集", pct)
+        base = "设备正在执行%s（进度 %s%%）。" % (
+            "图像采集" if is_img else "采集", pct)
+        # 第16周第二轮任务测试的优先修复（交互层·状态理解）：
+        # 忙态下"画面不可用但不询问"是最容易让用户看不懂的状态——原回答只说
+        # "正在执行采集（进度 —%）"，既没提刚看过的画面不可用，也没给下一步。
+        # 同伴 T6 三人全部失败、Q2 全靠"请稍候"自己猜动作。此处补上"为什么不问"
+        # 与可执行的恢复动作（等 / 取消 / 之后再重拍），不改变任何询问资格判定。
+        snap = conn.execute(
+            "SELECT * FROM snapshots ORDER BY t_server_recv_ms DESC, id DESC LIMIT 1"
+        ).fetchone()
+        if snap is not None:
+            usable_ok, usable_why = vision.usable(conn, snap["id"])
+            _elig, why, _ask = vision.ask_eligibility(conn, snap)
+            # 只有"确实判为不可用"且被忙态挡住才补话；no_inference（还没分析）
+            # 时不能凭空说画面不可用——与项目"无证据不补造"口径一致。
+            if (why == "task_busy" and not usable_ok
+                    and usable_why != "no_inference"):
+                base += (" 刚看的画面可能不太可用，但设备正忙，暂时不询问是否重拍；"
+                         "等当前任务结束，或说“取消”停掉它，再问我状态或说“重拍”。")
+        return base
     if st == "done":
         if is_img:
             r = c.get("result") or {}

@@ -1,0 +1,609 @@
+{
+  "peer": "MIG",
+  "module": "recapture-loop",
+  "run_at": "2026-12-24T06:22:26.259521+00:00",
+  "test_type": "同伴测试（同班交叉测试，智能体同伴）；非目标用户、非儿童/老人群体",
+  "build": {
+    "name": "week16-stable",
+    "commit": "2d9d06efabdae6b089889a4fa26ee04e418953bf",
+    "branch": "week-15",
+    "dirty": true,
+    "tool_sha256": "d429d9f4756d2f60b1131aa76dd5ea58af2ec09a3dc1f02d1e7d4431b2cc37c6",
+    "python": "3.13.14",
+    "deps": {
+      "fastapi": "0.141.1",
+      "httpx": "0.28.1",
+      "uvicorn": "0.40.0",
+      "pytest": "9.2.0"
+    },
+    "frozen_env": {
+      "INGEST_TOKEN": "w16-ingest-token",
+      "CONTROL_TOKEN": "w16-control-token",
+      "PYTHONIOENCODING": "utf-8"
+    },
+    "model": "未配置 VISION_BASE_URL → 回放标注 replay-rule-1（合成字节判类，非真实推理；不采集真实面孔/行踪/健康判断）",
+    "device": "claim 模拟 ESP32-S3（fw 0.9.0），无实体板卡",
+    "service": "FastAPI + SQLite，本机 127.0.0.1，每任务独立隔离库",
+    "interaction": "assistant/chat 语音意图 + /asks 横幅 + snapshots/{id}/ask 按钮"
+  },
+  "sample_count": 1,
+  "tasks": [
+    {
+      "id": "T1",
+      "card": "拍一张照片，看看系统会不会主动提醒你画面可能不可用、要不要重拍。",
+      "week9_counterpart": "S1 前半",
+      "category": "core",
+      "steps": [
+        {
+          "seq": 1,
+          "action": "上报一条合成传感读数（建立设备上下文）",
+          "user_input": null,
+          "http_status": 201,
+          "observed": {
+            "ok": true,
+            "deduped": false,
+            "partial": false,
+            "n_accepted": 1,
+            "n_skipped": 0,
+            "accepted_up_to": 0
+          },
+          "polls": 0,
+          "elapsed_ms": 19
+        },
+        {
+          "seq": 2,
+          "action": "说“拍张照”",
+          "user_input": "拍张照",
+          "http_status": null,
+          "observed": {
+            "answer": "已受理：图像指令 req_0my16cqct_6d628c 已下发（设备最迟约 60 秒领取）。拿到画面会连同采集时刻一起显示，稍候。",
+            "intent": {
+              "action": "image",
+              "device_mac": "94:A9:90:1C:6F:D4",
+              "params": {},
+              "reason": "ok"
+            },
+            "command": {
+              "request_id": "req_0my16cqct_6d628c",
+              "op": "image",
+              "state": "pending",
+              "state_text": "等待设备领取"
+            },
+            "ok": true
+          },
+          "polls": 1,
+          "elapsed_ms": null,
+          "extra": {
+            "snapshot_id": 1
+          }
+        },
+        {
+          "seq": 3,
+          "action": "看这张照片的分析结果",
+          "user_input": null,
+          "http_status": 200,
+          "observed": {
+            "ask": {
+              "id": 1,
+              "state": "open",
+              "kind": "recapture"
+            },
+            "inference": {
+              "label": "occluded",
+              "score": 0.55,
+              "source": "replay",
+              "replay": null
+            },
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 51
+        },
+        {
+          "seq": 4,
+          "action": "问“图像采集完成了吗”",
+          "user_input": "图像采集完成了吗",
+          "http_status": 200,
+          "observed": {
+            "answer": "图像采集完成：服务端 14:22:27 收到画面（实拍）。 要重拍一张吗？（说“重拍”或“忽略”）",
+            "intent": {
+              "action": "status",
+              "device_mac": null,
+              "params": {},
+              "reason": "Status query — 只读"
+            },
+            "command": null,
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 16
+        }
+      ],
+      "attempts": [],
+      "objective": {
+        "ask_open": true,
+        "label": "occluded",
+        "status_answer": "图像采集完成：服务端 14:22:27 收到画面（实拍）。 要重拍一张吗？（说“重拍”或“忽略”）",
+        "status_mentions_choice": true,
+        "ground_truth_waiting_for": "系统在等你决定要不要重拍（说重拍或忽略）"
+      },
+      "success": true,
+      "failure": null,
+      "started_ms": 1798093347374,
+      "duration_ms": 236
+    },
+    {
+      "id": "T2",
+      "card": "按系统提示确认重拍，再拍一张新照片；确认系统不再重复追问。",
+      "week9_counterpart": "S1 后半",
+      "category": "core",
+      "steps": [
+        {
+          "seq": 1,
+          "action": "上报一条合成传感读数（建立设备上下文）",
+          "user_input": null,
+          "http_status": 201,
+          "observed": {
+            "ok": true,
+            "deduped": false,
+            "partial": false,
+            "n_accepted": 1,
+            "n_skipped": 0,
+            "accepted_up_to": 0
+          },
+          "polls": 0,
+          "elapsed_ms": 13
+        },
+        {
+          "seq": 2,
+          "action": "说“拍张照”",
+          "user_input": "拍张照",
+          "http_status": null,
+          "observed": {
+            "answer": "已受理：图像指令 req_0my16crc9_e9d0b2 已下发（设备最迟约 60 秒领取）。拿到画面会连同采集时刻一起显示，稍候。",
+            "intent": {
+              "action": "image",
+              "device_mac": "94:A9:90:1C:6F:D4",
+              "params": {},
+              "reason": "ok"
+            },
+            "command": {
+              "request_id": "req_0my16crc9_e9d0b2",
+              "op": "image",
+              "state": "pending",
+              "state_text": "等待设备领取"
+            },
+            "ok": true
+          },
+          "polls": 1,
+          "elapsed_ms": null,
+          "extra": {
+            "snapshot_id": 1
+          }
+        },
+        {
+          "seq": 3,
+          "action": "看分析结果",
+          "user_input": null,
+          "http_status": 200,
+          "observed": {
+            "ask": {
+              "id": 1,
+              "state": "open",
+              "kind": "recapture"
+            },
+            "inference": {
+              "label": "occluded",
+              "score": 0.55,
+              "source": "replay",
+              "replay": null
+            },
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 61
+        },
+        {
+          "seq": 4,
+          "action": "点“确认重拍”",
+          "user_input": "确认重拍",
+          "http_status": 200,
+          "observed": {
+            "ask": {
+              "id": 1,
+              "state": "confirmed",
+              "kind": "recapture"
+            },
+            "recapture": {
+              "request_id": "req_0my16crhk_e8138a",
+              "device_mac": "94:A9:90:1C:6F:D4",
+              "op": "image",
+              "state": "pending",
+              "attempts": 0,
+              "max_attempts": 2,
+              "client_token": "ask-37740598ed3d7986",
+              "note": "ask confirm recapture of snapshot 1",
+              "created_by": "ask",
+              "t_created_ms": 1798093348904,
+              "ttl_ms": 60000,
+              "timeout_ms": 30000,
+              "t_claimed_ms": null,
+              "t_started_ms": null,
+              "t_finished_ms": null,
+              "t_last_event_ms": 1798093348904,
+              "claimed_boot_id": null,
+              "claimed_fw": null,
+              "progress": null,
+              "error_code": null,
+              "error_message": null,
+              "samples_batch_id": null,
+              "n_samples": null,
+              "n_samples_device": null,
+              "requeues": 0,
+              "params": {},
+              "result": null,
+              "state_text": "等待设备领取",
+              "is_terminal": false,
+              "deadline_ms": 1798093408904,
+              "remaining_ms": 59994,
+              "age_ms": 6,
+              "elapsed_ms": 6,
+              "queue_ms": null,
+              "exec_ms": null,
+              "op_desc": "按需环境快照：设备拍一张环境图并上传（POST /commands/{rid}/image），done 回执前必须先传图；图像记录带采集时刻（服务端接收时刻为权威）",
+              "sample_count_mismatch": false,
+              "events": [
+                {
+                  "t_server_ms": 1798093348904,
+                  "from_state": null,
+                  "to_state": "pending",
+                  "actor": "ask",
+                  "detail": {
+                    "op": "image",
+                    "params": {},
+                    "ttl_ms": 60000,
+                    "timeout_ms": 30000,
+                    "client_token": "ask-37740598ed3d7986"
+                  }
+                }
+              ]
+            },
+            "ok": true,
+            "deduped": false
+          },
+          "polls": 0,
+          "elapsed_ms": 43
+        },
+        {
+          "seq": 5,
+          "action": "设备上传新照片（可用）",
+          "user_input": null,
+          "http_status": null,
+          "observed": null,
+          "polls": 1,
+          "elapsed_ms": null,
+          "extra": {
+            "snapshot_id": 2
+          }
+        },
+        {
+          "seq": 6,
+          "action": "看新照片分析结果",
+          "user_input": null,
+          "http_status": 200,
+          "observed": {
+            "ask_note": "usable",
+            "inference": {
+              "label": "usable",
+              "score": 0.55,
+              "source": "replay",
+              "replay": null
+            },
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 19
+        }
+      ],
+      "attempts": [],
+      "objective": {
+        "new_request_id": "req_0my16crhk_e8138a",
+        "old_request_id": "req_0my16crc9_e9d0b2",
+        "ask_after_new_pic": null,
+        "ask_note": "usable",
+        "pending_asks": 0
+      },
+      "success": true,
+      "failure": null,
+      "started_ms": 1798093348681,
+      "duration_ms": 362
+    },
+    {
+      "id": "T3",
+      "card": "对重拍询问说“忽略”，然后再拍一张同类照片，看看会不会又来打扰。",
+      "week9_counterpart": "S2",
+      "category": "core",
+      "steps": [
+        {
+          "seq": 1,
+          "action": "上报一条合成传感读数（建立设备上下文）",
+          "user_input": null,
+          "http_status": 201,
+          "observed": {
+            "ok": true,
+            "deduped": false,
+            "partial": false,
+            "n_accepted": 1,
+            "n_skipped": 0,
+            "accepted_up_to": 0
+          },
+          "polls": 0,
+          "elapsed_ms": 16
+        },
+        {
+          "seq": 2,
+          "action": "说“拍张照”",
+          "user_input": "拍张照",
+          "http_status": null,
+          "observed": {
+            "answer": "已受理：图像指令 req_0my16csg0_94c1cc 已下发（设备最迟约 60 秒领取）。拿到画面会连同采集时刻一起显示，稍候。",
+            "intent": {
+              "action": "image",
+              "device_mac": "94:A9:90:1C:6F:D4",
+              "params": {},
+              "reason": "ok"
+            },
+            "command": {
+              "request_id": "req_0my16csg0_94c1cc",
+              "op": "image",
+              "state": "pending",
+              "state_text": "等待设备领取"
+            },
+            "ok": true
+          },
+          "polls": 1,
+          "elapsed_ms": null,
+          "extra": {
+            "snapshot_id": 1
+          }
+        },
+        {
+          "seq": 3,
+          "action": "看分析结果",
+          "user_input": null,
+          "http_status": 200,
+          "observed": {
+            "ask": {
+              "id": 1,
+              "state": "open",
+              "kind": "recapture"
+            },
+            "inference": {
+              "label": "occluded",
+              "score": 0.55,
+              "source": "replay",
+              "replay": null
+            },
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 49
+        },
+        {
+          "seq": 4,
+          "action": "说“忽略”",
+          "user_input": "忽略",
+          "http_status": 200,
+          "observed": {
+            "answer": "好的，本轮不再打扰：已忽略这次重拍询问，冷却期（5 分钟）内同类画面不会重复询问。",
+            "intent": {
+              "action": "ask_ignore",
+              "device_mac": null,
+              "params": {},
+              "reason": "忽略重拍询问（第9周）"
+            },
+            "command": null,
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 37
+        },
+        {
+          "seq": 5,
+          "action": "再拍一张同类照片",
+          "user_input": "拍张照",
+          "http_status": null,
+          "observed": {
+            "answer": "已受理：图像指令 req_0my16csm3_19d7fc 已下发（设备最迟约 60 秒领取）。拿到画面会连同采集时刻一起显示，稍候。",
+            "intent": {
+              "action": "image",
+              "device_mac": "94:A9:90:1C:6F:D4",
+              "params": {},
+              "reason": "ok"
+            },
+            "command": {
+              "request_id": "req_0my16csm3_19d7fc",
+              "op": "image",
+              "state": "pending",
+              "state_text": "等待设备领取"
+            },
+            "ok": true
+          },
+          "polls": 1,
+          "elapsed_ms": null,
+          "extra": {
+            "snapshot_id": 2
+          }
+        },
+        {
+          "seq": 6,
+          "action": "看第二张分析结果",
+          "user_input": null,
+          "http_status": 200,
+          "observed": {
+            "ask_note": "cooldown",
+            "inference": {
+              "label": "occluded",
+              "score": 0.55,
+              "source": "replay",
+              "replay": null
+            },
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 35
+        }
+      ],
+      "attempts": [],
+      "objective": {
+        "ignore_answer": "好的，本轮不再打扰：已忽略这次重拍询问，冷却期（5 分钟）内同类画面不会重复询问。",
+        "ask_after_ignore": null,
+        "ask_note": "cooldown",
+        "pending_asks": 0
+      },
+      "success": true,
+      "failure": null,
+      "started_ms": 1798093350114,
+      "duration_ms": 417
+    },
+    {
+      "id": "T4",
+      "card": "系统把一张其实可用的照片判成不可用并询问；把判定纠正为可用，看询问是否作废。",
+      "week9_counterpart": "S3",
+      "category": "core",
+      "steps": [
+        {
+          "seq": 1,
+          "action": "上报一条合成传感读数（建立设备上下文）",
+          "user_input": null,
+          "http_status": 201,
+          "observed": {
+            "ok": true,
+            "deduped": false,
+            "partial": false,
+            "n_accepted": 1,
+            "n_skipped": 0,
+            "accepted_up_to": 0
+          },
+          "polls": 0,
+          "elapsed_ms": 15
+        },
+        {
+          "seq": 2,
+          "action": "说“拍张照”",
+          "user_input": "拍张照",
+          "http_status": null,
+          "observed": {
+            "answer": "已受理：图像指令 req_0my16ctld_864b05 已下发（设备最迟约 60 秒领取）。拿到画面会连同采集时刻一起显示，稍候。",
+            "intent": {
+              "action": "image",
+              "device_mac": "94:A9:90:1C:6F:D4",
+              "params": {},
+              "reason": "ok"
+            },
+            "command": {
+              "request_id": "req_0my16ctld_864b05",
+              "op": "image",
+              "state": "pending",
+              "state_text": "等待设备领取"
+            },
+            "ok": true
+          },
+          "polls": 1,
+          "elapsed_ms": null,
+          "extra": {
+            "snapshot_id": 1
+          }
+        },
+        {
+          "seq": 3,
+          "action": "看分析结果",
+          "user_input": null,
+          "http_status": 200,
+          "observed": {
+            "ask": {
+              "id": 1,
+              "state": "open",
+              "kind": "recapture"
+            },
+            "inference": {
+              "label": "occluded",
+              "score": 0.55,
+              "source": "replay",
+              "replay": null
+            },
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 58
+        },
+        {
+          "seq": 4,
+          "action": "把判定纠正为“可用”",
+          "user_input": "纠正为可用",
+          "http_status": 200,
+          "observed": {
+            "ok": true
+          },
+          "polls": 0,
+          "elapsed_ms": 29
+        },
+        {
+          "seq": 5,
+          "action": "看该画面的询问状态",
+          "user_input": null,
+          "http_status": 200,
+          "observed": {
+            "ask": {
+              "id": 1,
+              "state": "superseded",
+              "kind": "recapture"
+            },
+            "inference": {
+              "label": "occluded",
+              "score": 0.55,
+              "source": "replay",
+              "replay": null
+            },
+            "ok": true,
+            "snapshot": {
+              "id": 1
+            }
+          },
+          "polls": 0,
+          "elapsed_ms": 12
+        },
+        {
+          "seq": 6,
+          "action": "问“图像采集完成了吗”",
+          "user_input": "图像采集完成了吗",
+          "http_status": null,
+          "observed": null,
+          "polls": 0,
+          "elapsed_ms": 4,
+          "extra": {
+            "answer": "图像采集完成：服务端 14:22:31 收到画面（实拍）。"
+          }
+        }
+      ],
+      "attempts": [],
+      "objective": {
+        "ask_state": "superseded",
+        "status_answer": "图像采集完成：服务端 14:22:31 收到画面（实拍）。",
+        "no_repeat_question": true
+      },
+      "success": true,
+      "failure": null,
+      "started_ms": 1798093351598,
+      "duration_ms": 237
+    }
+  ],
+  "finished_at": "2026-12-24T06:22:31.851918+00:00",
+  "summary": {
+    "n_tasks": 4,
+    "n_success": 4,
+    "n_failed": 0,
+    "n_attempts": 0,
+    "total_duration_ms": 1252
+  }
+}
